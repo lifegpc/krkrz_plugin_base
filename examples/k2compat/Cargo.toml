@@ -1,0 +1,20 @@
+[package]
+name = "k2compat"
+version = "0.1.0"
+edition = "2024"
+description = "KiriKiri2 compatibility shim (`k2compat.dll`) re-implemented for krkrz."
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+krkrz_plugin_base = { path = "../../", default-features = false }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }

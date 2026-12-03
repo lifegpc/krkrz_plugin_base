@@ -451,7 +451,10 @@ fn process_webm(state: &FilterState) -> windows::core::Result<()> {
             .find(|pin| pin.spec.id == "Input")
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let bytes = std::mem::take(&mut *input.received.lock().unwrap());
-        crate::videos_log!("[videos] WebM demux starting with {} source bytes", bytes.len());
+        crate::videos_log!(
+            "[videos] WebM demux starting with {} source bytes",
+            bytes.len()
+        );
         let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::webm::WebmFile::parse(&bytes)
         }));
@@ -536,7 +539,10 @@ fn process_track_packets(
         return Ok(());
     };
     if output.peer.lock().unwrap().is_none() {
-        crate::videos_log!("[videos] skipping {} packets: output pin is not connected", output_id);
+        crate::videos_log!(
+            "[videos] skipping {} packets: output pin is not connected",
+            output_id
+        );
         return Ok(());
     }
     for (index, (packet, duration_ns)) in packets.into_iter().enumerate() {
@@ -650,10 +656,14 @@ fn process_codec_input(
                 let decode_started = std::time::Instant::now();
                 let mut decoder = state.vp9.lock().unwrap();
                 if decoder.is_none() {
-                    *decoder = Some(crate::vp9::Vp9Decoder::new());
+                    let (width, height) = state.video_dimensions.lock().unwrap().unwrap_or((0, 0));
+                    *decoder = Some(crate::vp9::Vp9Decoder::new_for_dimensions(width, height));
                 }
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decoder.as_mut().unwrap().decode_packet(bytes)
+                    decoder
+                        .as_mut()
+                        .unwrap()
+                        .decode_packet_timed(bytes, input_time)
                 }));
                 let frames = match decoded {
                     Ok(Ok(frames)) => frames,
@@ -1362,7 +1372,8 @@ impl IEnumMediaTypes_Impl for MediaTypeEnumerator_Impl {
                     media_type.cbFormat,
                     media_type.pbFormat,
                     _dimensions.map(|format| match format {
-                        FormatKind::Vp9 { width, height } | FormatKind::Rgb32 { width, height } => (width, height),
+                        FormatKind::Vp9 { width, height } | FormatKind::Rgb32 { width, height } =>
+                            (width, height),
                         _ => (0, 0),
                     })
                 );
@@ -1471,13 +1482,7 @@ fn make_media_type(spec: MediaSpec) -> windows::core::Result<AM_MEDIA_TYPE> {
                 )
                 .to_vec()
             };
-            (
-                FORMAT_WaveFormatEx,
-                Some(format),
-                4,
-                true,
-                false,
-            )
+            (FORMAT_WaveFormatEx, Some(format), 4, true, false)
         }
     };
     let (format_data, format_size) = if let Some(bytes) = format {

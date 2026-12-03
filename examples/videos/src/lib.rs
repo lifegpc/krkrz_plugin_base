@@ -20,6 +20,9 @@ pub mod webm;
 #[cfg(feature = "vp9")]
 pub mod vp9;
 
+#[cfg(all(windows, feature = "vp9-d3d11"))]
+mod vp9_d3d11;
+
 #[cfg(feature = "opus")]
 pub mod opus;
 
@@ -30,6 +33,7 @@ mod directshow;
 pub mod features {
     pub const WEBM: bool = cfg!(feature = "webm");
     pub const VP9: bool = cfg!(feature = "vp9");
+    pub const VP9_D3D11: bool = cfg!(feature = "vp9-d3d11");
     pub const OPUS: bool = cfg!(feature = "opus");
 }
 

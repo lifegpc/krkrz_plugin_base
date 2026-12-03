@@ -8,11 +8,19 @@ description = "DirectShow WebM video plugin for krkrz."
 crate-type = ["cdylib"]
 
 [features]
+d3d11 = ["vp9-d3d11"]
 default = ["webm", "vp9", "opus"]
 log = []
 webm = []
 vp9 = ["dep:rvp9-decoder", "dep:rvp9-core"]
 opus = ["dep:opus-rs"]
+vp9-d3d11 = [
+    "vp9",
+    "windows/Win32_Graphics_Direct3D",
+    "windows/Win32_Graphics_Direct3D11",
+    "windows/Win32_Graphics_Dxgi",
+    "windows/Win32_Graphics_Dxgi_Common",
+]
 
 [dependencies]
 krkrz_plugin_base = { path = "../../", default-features = false, features = ["com"] }

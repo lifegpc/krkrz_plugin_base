@@ -2,6 +2,8 @@
 
 pub struct Vp9Decoder {
     inner: rvp9_decoder::Decoder,
+    #[cfg(all(windows, feature = "vp9-d3d11"))]
+    hardware: Option<crate::vp9_d3d11::HardwareDecoder>,
     #[cfg(feature = "log")]
     stats_started: std::time::Instant,
     #[cfg(feature = "log")]
@@ -17,8 +19,31 @@ pub struct DecodedVideoFrame {
 
 impl Vp9Decoder {
     pub fn new() -> Self {
+        Self::new_for_dimensions(0, 0)
+    }
+
+    pub fn new_for_dimensions(width: u32, height: u32) -> Self {
+        let _ = (width, height);
+        #[cfg(all(windows, feature = "vp9-d3d11"))]
+        let hardware = match crate::vp9_d3d11::HardwareDecoder::new(width, height) {
+            Ok(decoder) => {
+                if decoder.is_hardware() {
+                    crate::videos_log!("[videos] VP9 using D3D11 hardware MFT");
+                } else {
+                    crate::videos_log!("[videos] VP9 using Microsoft VP9 Decoder MFT");
+                }
+                Some(decoder)
+            }
+            Err(error) => {
+                let _ = &error;
+                crate::videos_log!("[videos] D3D11 VP9 unavailable, using RVP9: {error}");
+                None
+            }
+        };
         Self {
             inner: rvp9_decoder::Decoder::new(),
+            #[cfg(all(windows, feature = "vp9-d3d11"))]
+            hardware,
             #[cfg(feature = "log")]
             stats_started: std::time::Instant::now(),
             #[cfg(feature = "log")]
@@ -33,6 +58,35 @@ impl Vp9Decoder {
     /// Decode one WebM VP9 block. RVP9 parses superframes and processes every
     /// constituent frame in decode order so reference state is preserved.
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<Vec<DecodedVideoFrame>, String> {
+        self.decode_packet_timed(packet, None)
+    }
+
+    pub fn decode_packet_timed(
+        &mut self,
+        packet: &[u8],
+        time: Option<(i64, i64)>,
+    ) -> Result<Vec<DecodedVideoFrame>, String> {
+        let _ = time;
+        #[cfg(all(windows, feature = "vp9-d3d11"))]
+        if let Some(hardware) = &mut self.hardware {
+            #[cfg(feature = "log")]
+            let started = std::time::Instant::now();
+            let frames = hardware.decode_packet(packet, time)?;
+            #[cfg(feature = "log")]
+            for frame in &frames {
+                self.decoded_frames += 1;
+                let fps = self.decoded_frames as f64
+                    / self.stats_started.elapsed().as_secs_f64().max(f64::EPSILON);
+                crate::videos_log!(
+                    "[videos] VP9 MFT frame {}: decode+output={:.2} ms, average={:.2} fps",
+                    self.decoded_frames,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    fps
+                );
+                let _ = frame;
+            }
+            return Ok(frames);
+        }
         let frames = self
             .inner
             .parse_packet(packet)

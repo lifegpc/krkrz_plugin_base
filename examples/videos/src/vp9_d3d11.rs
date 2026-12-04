@@ -8,6 +8,7 @@
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{E_FAIL, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
@@ -50,6 +51,7 @@ pub(crate) struct HardwareDecoder {
     output_provides_samples: bool,
     hardware: bool,
     gpu_converter: Option<D3d11Nv12Pipeline>,
+    padded_dimensions_logged: AtomicBool,
 }
 
 impl HardwareDecoder {
@@ -64,7 +66,7 @@ impl HardwareDecoder {
         let d3d = match create_d3d11_device_manager() {
             Ok(resources) => Some(resources),
             Err(error) => {
-                crate::videos_log!(
+                crate::videos_info!(
                     "[videos] D3D11 device creation failed; trying Microsoft VP9 MFT: {error}"
                 );
                 None
@@ -74,12 +76,12 @@ impl HardwareDecoder {
             match create_hardware_transform() {
                 Ok(transform) => (transform, true),
                 Err(error) => {
-                    crate::videos_log!("[videos] Hardware VP9 MFT unavailable: {error}");
+                    crate::videos_info!("[videos] Hardware VP9 MFT unavailable: {error}");
                     (create_microsoft_vpx_transform()?, false)
                 }
             }
         } else {
-            crate::videos_log!("[videos] D3D11 device unavailable; trying Microsoft VP9 MFT");
+            crate::videos_info!("[videos] D3D11 device unavailable; trying Microsoft VP9 MFT");
             (create_microsoft_vpx_transform()?, false)
         };
         let attributes = unsafe { transform.GetAttributes() }
@@ -95,13 +97,13 @@ impl HardwareDecoder {
             (Some(device), Some(context)) => {
                 match D3d11Nv12Pipeline::new(device, context, width, height) {
                     Ok(pipeline) => {
-                        crate::videos_log!(
+                        crate::videos_info!(
                             "[videos] D3D11 NV12-to-BGRA Video Processor ready: {width}x{height}"
                         );
                         Some(pipeline)
                     }
                     Err(error) => {
-                        crate::videos_log!(
+                        crate::videos_info!(
                             "[videos] D3D11 NV12 color conversion unavailable; using CPU conversion: {error}"
                         );
                         None
@@ -144,7 +146,7 @@ impl HardwareDecoder {
         let _ = unsafe { transform.GetInputStreamInfo(0, &mut input_info) };
         let output_info = unsafe { transform.GetOutputStreamInfo(0) }
             .map_err(|error| format!("Cannot query MFT output requirements: {error}"))?;
-        crate::videos_log!(
+        crate::videos_info!(
             "[videos] {} VP9 MFT initialized: {}x{}, feature-level={feature_level:?}, output flags=0x{:X}, size={}",
             if hardware {
                 "Hardware"
@@ -174,6 +176,7 @@ impl HardwareDecoder {
                 != 0,
             hardware,
             gpu_converter,
+            padded_dimensions_logged: AtomicBool::new(false),
         })
     }
 
@@ -314,7 +317,7 @@ impl HardwareDecoder {
             );
             self.output_provides_samples =
                 stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-            crate::videos_log!(
+            crate::videos_info!(
                 "[videos] VP9 MFT output type renegotiated to NV12 (index {index}), flags=0x{:X}, size={}",
                 stream_info.dwFlags,
                 stream_info.cbSize
@@ -447,8 +450,10 @@ impl HardwareDecoder {
                 desc.Width, desc.Height, self.width, self.height, desc.Format
             ));
         }
-        if desc.Width != self.width || desc.Height != self.height {
-            crate::videos_log!(
+        if (desc.Width != self.width || desc.Height != self.height)
+            && !self.padded_dimensions_logged.swap(true, Ordering::Relaxed)
+        {
+            crate::videos_info!(
                 "[videos] MFT NV12 texture has padded dimensions {}x{}; visible frame is {}x{}",
                 desc.Width,
                 desc.Height,

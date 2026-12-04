@@ -12,6 +12,22 @@ macro_rules! videos_log {
     }};
 }
 
+/// Always-on video status information. `log` remains reserved for verbose traces.
+#[macro_export]
+macro_rules! videos_info {
+    ($($arg:tt)*) => {{
+        krkrz_plugin_base::log!($($arg)*);
+    }};
+}
+
+/// Always-on video failure diagnostics.
+#[macro_export]
+macro_rules! videos_error {
+    ($($arg:tt)*) => {{
+        krkrz_plugin_base::log!($($arg)*);
+    }};
+}
+
 use krkrz_plugin_base::tp_stub;
 
 #[cfg(feature = "webm")]
@@ -56,7 +72,7 @@ unsafe extern "system-unwind" fn v2_link(exporter: *mut tp_stub::iTVPFunctionExp
     #[cfg(all(feature = "webm", feature = "vp9"))]
     unsafe {
         let extension = tp_stub::ttstr::from(".webm");
-        crate::videos_log!("[videos] registering .webm DirectShow filters");
+        crate::videos_info!("[videos] registering .webm DirectShow filters");
         tp_stub::TVPRegisterDSVideoCodec(
             &extension,
             (&raw mut WEBM_FORMAT_GUID).cast(),
@@ -78,7 +94,7 @@ unsafe extern "system-unwind" fn v2_link(exporter: *mut tp_stub::iTVPFunctionExp
 unsafe extern "system-unwind" fn v2_unlink() -> i32 {
     crate::videos_log!("[videos] V2Unlink begin");
     if unsafe { tp_stub::TVPPluginGlobalRefCount > REF_COUNT_AT_LINK } {
-        crate::videos_log!("[videos] Cannot unlink while plugin references are active");
+        crate::videos_error!("[videos] Cannot unlink while plugin references are active");
         return tp_stub::TJS_E_FAIL;
     }
 

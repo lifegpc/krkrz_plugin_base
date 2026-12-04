@@ -461,21 +461,21 @@ fn process_webm(state: &FilterState) -> windows::core::Result<()> {
         let file = match parsed {
             Ok(Ok(file)) => file,
             Ok(Err(_error)) => {
-                crate::videos_log!("[videos] WebM parse error: {_error:?}");
+                crate::videos_error!("[videos] WebM parse error: {_error:?}");
                 return Err(Error::from_hresult(E_FAIL));
             }
             Err(_) => {
-                crate::videos_log!("[videos] panic while parsing WebM");
+                crate::videos_error!("[videos] panic while parsing WebM");
                 return Err(Error::from_hresult(E_FAIL));
             }
         };
-        crate::videos_log!(
+        crate::videos_info!(
             "[videos] WebM parsed: {} tracks, {} packets",
             file.tracks.len(),
             file.packets.len()
         );
         for _track in &file.tracks {
-            crate::videos_log!(
+            crate::videos_info!(
                 "[videos] track {}: {} {:?}x{:?} channels={:?}",
                 _track.number,
                 _track.codec_id,
@@ -507,7 +507,7 @@ fn process_webm(state: &FilterState) -> windows::core::Result<()> {
                 _ => {}
             }
         }
-        crate::videos_log!(
+        crate::videos_info!(
             "[videos] dispatching {} VP9 and {} Opus packets on separate workers",
             video_packets.len(),
             audio_packets.len()
@@ -577,8 +577,8 @@ fn start_webm_demux(state: Arc<FilterState>) {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_webm(&state)));
         match result {
             Ok(Ok(())) => crate::videos_log!("[videos] WebM demux worker finished"),
-            Ok(Err(_error)) => crate::videos_log!("[videos] WebM demux worker failed: {_error}"),
-            Err(_) => crate::videos_log!("[videos] panic in WebM demux worker"),
+            Ok(Err(_error)) => crate::videos_error!("[videos] WebM demux worker failed: {_error}"),
+            Err(_) => crate::videos_error!("[videos] panic in WebM demux worker"),
         }
     });
 }
@@ -626,11 +626,11 @@ fn process_codec_input(
                 let pcm = match decoded {
                     Ok(Ok(pcm)) => pcm,
                     Ok(Err(_error)) => {
-                        crate::videos_log!("[videos] Opus decode error: {_error}");
+                        crate::videos_error!("[videos] Opus decode error: {_error}");
                         return Err(Error::from_hresult(E_FAIL));
                     }
                     Err(_) => {
-                        crate::videos_log!("[videos] panic in Opus decoder");
+                        crate::videos_error!("[videos] panic in Opus decoder");
                         return Err(Error::from_hresult(E_FAIL));
                     }
                 };
@@ -668,11 +668,11 @@ fn process_codec_input(
                 let frames = match decoded {
                     Ok(Ok(frames)) => frames,
                     Ok(Err(_error)) => {
-                        crate::videos_log!("[videos] VP9 decode error: {_error}");
+                        crate::videos_error!("[videos] VP9 decode error: {_error}");
                         return Err(Error::from_hresult(E_FAIL));
                     }
                     Err(_) => {
-                        crate::videos_log!("[videos] panic in VP9 decoder");
+                        crate::videos_error!("[videos] panic in VP9 decoder");
                         return Err(Error::from_hresult(E_FAIL));
                     }
                 };
@@ -1058,17 +1058,17 @@ impl IPin_Impl for PinCom_Impl {
                 let file = match parsed {
                     Ok(Ok(file)) => file,
                     Ok(Err(_error)) => {
-                        crate::videos_log!("[videos] WebM header parse error: {_error:?}");
+                        crate::videos_error!("[videos] WebM header parse error: {_error:?}");
                         return Err(Error::from_hresult(E_FAIL));
                     }
                     Err(_) => {
-                        crate::videos_log!("[videos] panic while reading WebM header");
+                        crate::videos_error!("[videos] panic while reading WebM header");
                         return Err(Error::from_hresult(E_FAIL));
                     }
                 };
                 if let Some(track) = file.tracks.iter().find(|track| track.codec_id == "V_VP9") {
                     let (Some(width), Some(height)) = (track.width, track.height) else {
-                        crate::videos_log!("[videos] VP9 track has no pixel dimensions");
+                        crate::videos_error!("[videos] VP9 track has no pixel dimensions");
                         return Err(Error::from_hresult(E_INVALIDARG));
                     };
                     let (width, height) = (
@@ -1084,7 +1084,7 @@ impl IPin_Impl for PinCom_Impl {
                         .upgrade()
                         .ok_or_else(|| Error::from_hresult(E_FAIL))?;
                     *owner.video_dimensions.lock().unwrap() = Some((width, height));
-                    crate::videos_log!("[videos] WebM VP9 dimensions: {width}x{height}");
+                    crate::videos_info!("[videos] WebM VP9 dimensions: {width}x{height}");
                 }
                 *self.state.received.lock().unwrap() = bytes;
                 let _ = available;
@@ -1114,9 +1114,9 @@ impl IPin_Impl for PinCom_Impl {
                     .upgrade()
                     .ok_or_else(|| Error::from_hresult(E_FAIL))?;
                 *owner.video_dimensions.lock().unwrap() = Some((width, height));
-                crate::videos_log!("[videos] VP9 decoder negotiated {width}x{height}");
+                crate::videos_info!("[videos] VP9 decoder negotiated {width}x{height}");
             } else {
-                crate::videos_log!("[videos] VP9 media type format block was not recognized");
+                crate::videos_error!("[videos] VP9 media type format block was not recognized");
             }
         }
         Ok(())

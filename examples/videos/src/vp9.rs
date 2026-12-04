@@ -28,15 +28,15 @@ impl Vp9Decoder {
         let hardware = match crate::vp9_d3d11::HardwareDecoder::new(width, height) {
             Ok(decoder) => {
                 if decoder.is_hardware() {
-                    crate::videos_log!("[videos] VP9 using D3D11 hardware MFT");
+                    crate::videos_info!("[videos] VP9 using D3D11 hardware MFT");
                 } else {
-                    crate::videos_log!("[videos] VP9 using Microsoft VP9 Decoder MFT");
+                    crate::videos_info!("[videos] VP9 using Microsoft VP9 Decoder MFT");
                 }
                 Some(decoder)
             }
             Err(error) => {
                 let _ = &error;
-                crate::videos_log!("[videos] D3D11 VP9 unavailable, using RVP9: {error}");
+                crate::videos_info!("[videos] D3D11 VP9 unavailable, using RVP9: {error}");
                 None
             }
         };

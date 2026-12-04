@@ -1,5 +1,9 @@
 //! AV1 packet decoder backed by libdav1d.
 
+#[cfg(target_arch = "x86")]
+use std::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 use std::ffi::{CStr, c_int};
 use std::ptr;
 use std::sync::OnceLock;
@@ -236,6 +240,8 @@ fn convert_picture(picture: &dav1d::Dav1dPicture) -> Result<DecodedVideoFrame, S
             .and_then(|n| n.checked_mul(4))
             .ok_or("AV1 frame size overflow")?
     ];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let use_avx2 = bpc == 8 && !monochrome && is_x86_feature_detected!("avx2");
     for y in 0..height {
         let yrow = unsafe {
             std::slice::from_raw_parts(y_plane.add(y * y_stride), width * bytes_per_sample)
@@ -260,24 +266,187 @@ fn convert_picture(picture: &dav1d::Dav1dPicture) -> Result<DecodedVideoFrame, S
                 )
             })
         };
-        for x in 0..width {
-            let luma = read_sample(yrow, x, bpc);
-            let (cb, cr) = if monochrome {
-                (0, 0)
-            } else {
-                let cx = x >> subsample_x;
-                let (urow, vrow) = chroma_row.unwrap();
-                (read_sample(urow, cx, bpc), read_sample(vrow, cx, bpc))
-            };
-            let offset = ((height - 1 - y) * width + x) * 4;
-            yuv_to_bgra(&mut bgra[offset..offset + 4], luma, cb, cr, bpc);
+        let output_row = &mut bgra[(height - 1 - y) * width * 4..(height - y) * width * 4];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx2 {
+            let (urow, vrow) = chroma_row.unwrap();
+            let converted =
+                unsafe { convert_row_avx2(yrow, urow, vrow, output_row, width, subsample_x) };
+            if converted == width {
+                continue;
+            }
+            // The vector routine handles full eight-pixel blocks; process the tail below.
+            convert_row_scalar(
+                yrow,
+                chroma_row,
+                &mut output_row[converted * 4..],
+                converted,
+                width,
+                subsample_x,
+                bpc,
+                monochrome,
+            );
+            continue;
         }
+        convert_row_scalar(
+            yrow,
+            chroma_row,
+            output_row,
+            0,
+            width,
+            subsample_x,
+            bpc,
+            monochrome,
+        );
     }
     Ok(DecodedVideoFrame {
         width,
         height,
         bgra,
     })
+}
+
+fn convert_row_scalar(
+    yrow: &[u8],
+    chroma_row: Option<(&[u8], &[u8])>,
+    output: &mut [u8],
+    start_x: usize,
+    width: usize,
+    subsample_x: usize,
+    bpc: usize,
+    monochrome: bool,
+) {
+    for x in start_x..width {
+        let luma = read_sample(yrow, x, bpc);
+        let (cb, cr) = if monochrome {
+            (0, 0)
+        } else {
+            let (urow, vrow) = chroma_row.unwrap();
+            let cx = x >> subsample_x;
+            (read_sample(urow, cx, bpc), read_sample(vrow, cx, bpc))
+        };
+        yuv_to_bgra(
+            &mut output[(x - start_x) * 4..(x - start_x + 1) * 4],
+            luma,
+            cb,
+            cr,
+            bpc,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn convert_row_avx2(
+    yrow: &[u8],
+    urow: &[u8],
+    vrow: &[u8],
+    output: &mut [u8],
+    width: usize,
+    subsample_x: usize,
+) -> usize {
+    let mut x = 0;
+    while x + 8 <= width {
+        let y_values = unsafe {
+            _mm256_cvtepu8_epi32(_mm_loadl_epi64(yrow.as_ptr().add(x).cast::<__m128i>()))
+        };
+        let chroma_index = |lane: usize| (x + lane) >> subsample_x;
+        let cb = _mm256_setr_epi32(
+            urow[chroma_index(0)] as i32,
+            urow[chroma_index(1)] as i32,
+            urow[chroma_index(2)] as i32,
+            urow[chroma_index(3)] as i32,
+            urow[chroma_index(4)] as i32,
+            urow[chroma_index(5)] as i32,
+            urow[chroma_index(6)] as i32,
+            urow[chroma_index(7)] as i32,
+        );
+        let cr = _mm256_setr_epi32(
+            vrow[chroma_index(0)] as i32,
+            vrow[chroma_index(1)] as i32,
+            vrow[chroma_index(2)] as i32,
+            vrow[chroma_index(3)] as i32,
+            vrow[chroma_index(4)] as i32,
+            vrow[chroma_index(5)] as i32,
+            vrow[chroma_index(6)] as i32,
+            vrow[chroma_index(7)] as i32,
+        );
+        let zero = _mm256_setzero_si256();
+        let y = _mm256_max_epi32(_mm256_sub_epi32(y_values, _mm256_set1_epi32(16)), zero);
+        let cb = _mm256_sub_epi32(cb, _mm256_set1_epi32(128));
+        let cr = _mm256_sub_epi32(cr, _mm256_set1_epi32(128));
+        let rounding = _mm256_set1_epi32(128);
+        let r = _mm256_min_epi32(
+            _mm256_max_epi32(
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_add_epi32(
+                            _mm256_mullo_epi32(y, _mm256_set1_epi32(298)),
+                            _mm256_mullo_epi32(cr, _mm256_set1_epi32(409)),
+                        ),
+                        rounding,
+                    ),
+                    8,
+                ),
+                zero,
+            ),
+            _mm256_set1_epi32(255),
+        );
+        let g = _mm256_min_epi32(
+            _mm256_max_epi32(
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_sub_epi32(
+                            _mm256_mullo_epi32(y, _mm256_set1_epi32(298)),
+                            _mm256_add_epi32(
+                                _mm256_mullo_epi32(cb, _mm256_set1_epi32(100)),
+                                _mm256_mullo_epi32(cr, _mm256_set1_epi32(208)),
+                            ),
+                        ),
+                        rounding,
+                    ),
+                    8,
+                ),
+                zero,
+            ),
+            _mm256_set1_epi32(255),
+        );
+        let b = _mm256_min_epi32(
+            _mm256_max_epi32(
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_add_epi32(
+                            _mm256_mullo_epi32(y, _mm256_set1_epi32(298)),
+                            _mm256_mullo_epi32(cb, _mm256_set1_epi32(516)),
+                        ),
+                        rounding,
+                    ),
+                    8,
+                ),
+                zero,
+            ),
+            _mm256_set1_epi32(255),
+        );
+        let mut red = [0i32; 8];
+        let mut green = [0i32; 8];
+        let mut blue = [0i32; 8];
+        unsafe {
+            _mm256_storeu_si256(red.as_mut_ptr().cast::<__m256i>(), r);
+            _mm256_storeu_si256(green.as_mut_ptr().cast::<__m256i>(), g);
+            _mm256_storeu_si256(blue.as_mut_ptr().cast::<__m256i>(), b);
+        }
+        for lane in 0..8 {
+            let offset = (x + lane) * 4;
+            output[offset..offset + 4].copy_from_slice(&[
+                blue[lane] as u8,
+                green[lane] as u8,
+                red[lane] as u8,
+                0xff,
+            ]);
+        }
+        x += 8;
+    }
+    x
 }
 
 fn read_sample(row: &[u8], index: usize, bpc: usize) -> i32 {

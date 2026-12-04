@@ -27,7 +27,8 @@ use windows::core::{
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum FilterKind {
     WebmSplitter,
-    Vp9Decoder,
+    VideoDecoder,
+    #[allow(dead_code)]
     OpusDecoder,
     #[allow(dead_code)]
     DisabledAudio,
@@ -36,7 +37,7 @@ pub(crate) enum FilterKind {
 #[derive(Clone, Copy)]
 enum FormatKind {
     None,
-    Vp9 { width: u32, height: u32 },
+    CompressedVideo { width: u32, height: u32 },
     Rgb32 { width: u32, height: u32 },
     Pcm16Stereo48k,
 }
@@ -90,11 +91,14 @@ struct FilterState {
     pins: Vec<Arc<PinState>>,
     pin_interfaces: Mutex<Vec<IPin>>,
     video_dimensions: Mutex<Option<(u32, u32)>>,
+    video_subtype: Mutex<Option<GUID>>,
     pull_source: AtomicBool,
     demux_started: AtomicBool,
     stop_requested: AtomicBool,
     #[cfg(feature = "vp9")]
     vp9: Mutex<Option<crate::vp9::Vp9Decoder>>,
+    #[cfg(feature = "av1")]
+    av1: Mutex<Option<crate::av1::Av1Decoder>>,
     #[cfg(feature = "opus")]
     opus: Mutex<Option<crate::opus::OpusDecoder>>,
 }
@@ -130,22 +134,55 @@ fn output_media(major: GUID, subtype: GUID, format: FormatKind) -> MediaSpec {
     }
 }
 
+fn video_compressed_media() -> Vec<MediaSpec> {
+    let mut media_types = Vec::new();
+    #[cfg(feature = "vp9")]
+    media_types.push(output_media(
+        MEDIATYPE_Video,
+        fourcc(b"VP90"),
+        FormatKind::CompressedVideo {
+            width: 1,
+            height: 1,
+        },
+    ));
+    #[cfg(feature = "av1")]
+    media_types.push(output_media(
+        MEDIATYPE_Video,
+        fourcc(b"AV01"),
+        FormatKind::CompressedVideo {
+            width: 1,
+            height: 1,
+        },
+    ));
+    media_types
+}
+
 fn resolved_media_types(pin: &PinState) -> Vec<MediaSpec> {
     let Some(owner) = pin.owner.upgrade() else {
         return pin.spec.media.clone();
     };
-    let Some((width, height)) = *owner.video_dimensions.lock().unwrap() else {
-        return pin.spec.media.clone();
+    let selected_subtype = *owner.video_subtype.lock().unwrap();
+    let media_types = if matches!(owner.kind, FilterKind::WebmSplitter) && pin.spec.id == "Video" {
+        pin.spec
+            .media
+            .iter()
+            .copied()
+            .filter(|item| selected_subtype.is_none_or(|subtype| item.subtype == subtype))
+            .collect::<Vec<_>>()
+    } else {
+        pin.spec.media.clone()
     };
-    pin.spec
-        .media
+    let Some((width, height)) = *owner.video_dimensions.lock().unwrap() else {
+        return media_types;
+    };
+    media_types
         .iter()
         .map(|spec| {
             let format = match (owner.kind, pin.spec.id, spec.format) {
-                (FilterKind::WebmSplitter, "Video", FormatKind::Vp9 { .. }) => {
-                    FormatKind::Vp9 { width, height }
+                (FilterKind::WebmSplitter, "Video", FormatKind::CompressedVideo { .. }) => {
+                    FormatKind::CompressedVideo { width, height }
                 }
-                (FilterKind::Vp9Decoder, "Output", FormatKind::Rgb32 { .. }) => {
+                (FilterKind::VideoDecoder, "Output", FormatKind::Rgb32 { .. }) => {
                     FormatKind::Rgb32 { width, height }
                 }
                 _ => spec.format,
@@ -170,16 +207,9 @@ fn filter_state(kind: FilterKind) -> Arc<FilterState> {
                 },
                 PinSpec {
                     id: "Video",
-                    name: "VP9 output",
+                    name: "WebM video output",
                     direction: PINDIR_OUTPUT,
-                    media: vec![output_media(
-                        MEDIATYPE_Video,
-                        fourcc(b"VP90"),
-                        FormatKind::Vp9 {
-                            width: 1,
-                            height: 1,
-                        },
-                    )],
+                    media: video_compressed_media(),
                 },
                 PinSpec {
                     id: "Audio",
@@ -189,15 +219,15 @@ fn filter_state(kind: FilterKind) -> Arc<FilterState> {
                 },
             ],
         ),
-        FilterKind::Vp9Decoder => (
-            "Rust VP9 Decoder",
+        FilterKind::VideoDecoder => (
+            "Rust VP9/AV1 Decoder",
             GUID::from_u128(0x6ed33d7a_2b16_4f9d_8f13_fbd3cf8c3202),
             vec![
                 PinSpec {
                     id: "Input",
-                    name: "VP9 input",
+                    name: "VP9/AV1 input",
                     direction: PINDIR_INPUT,
-                    media: vec![media(MEDIATYPE_Video, fourcc(b"VP90"))],
+                    media: video_compressed_media(),
                 },
                 PinSpec {
                     id: "Output",
@@ -244,7 +274,7 @@ fn filter_state(kind: FilterKind) -> Arc<FilterState> {
     };
     if matches!(kind, FilterKind::WebmSplitter) {
         specs.retain(|pin| match pin.id {
-            "Video" => cfg!(feature = "vp9"),
+            "Video" => cfg!(any(feature = "vp9", feature = "av1")),
             "Audio" => cfg!(feature = "opus"),
             _ => true,
         });
@@ -272,11 +302,14 @@ fn filter_state(kind: FilterKind) -> Arc<FilterState> {
             .collect(),
         pin_interfaces: Mutex::new(Vec::new()),
         video_dimensions: Mutex::new(None),
+        video_subtype: Mutex::new(None),
         pull_source: AtomicBool::new(false),
         demux_started: AtomicBool::new(false),
         stop_requested: AtomicBool::new(false),
         #[cfg(feature = "vp9")]
         vp9: Mutex::new(None),
+        #[cfg(feature = "av1")]
+        av1: Mutex::new(None),
         #[cfg(feature = "opus")]
         opus: Mutex::new(None),
     });
@@ -328,7 +361,7 @@ fn connect_allocator(output: &PinState, receive: &IPin) -> windows::core::Result
                 .and_then(|bytes| i32::try_from(bytes).ok())
                 .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?,
         ),
-        FormatKind::Vp9 { .. } => (4, 16 * 1024 * 1024),
+        FormatKind::CompressedVideo { .. } => (4, 16 * 1024 * 1024),
         FormatKind::Pcm16Stereo48k => (4, 192_000),
         FormatKind::None => (4, 16 * 1024 * 1024),
     };
@@ -484,6 +517,10 @@ fn process_webm(state: &FilterState) -> windows::core::Result<()> {
                 _track.channels
             );
         }
+        let selected_video = file.tracks.iter().find(|track| {
+            track.kind == crate::webm::TrackKind::Video && supported_video_codec(&track.codec_id)
+        });
+        let selected_video_number = selected_video.map(|track| track.number);
         let tracks = file
             .tracks
             .iter()
@@ -500,15 +537,16 @@ fn process_webm(state: &FilterState) -> windows::core::Result<()> {
             let Some((codec_id, default_duration_ns)) = tracks.get(&packet.track_number) else {
                 continue;
             };
+            let packet_track_number = packet.track_number;
             let entry = (packet, default_duration_ns.unwrap_or(20_000_000));
-            match *codec_id {
-                "V_VP9" => video_packets.push(entry),
-                "A_OPUS" => audio_packets.push(entry),
-                _ => {}
+            if selected_video_number == Some(packet_track_number) {
+                video_packets.push(entry);
+            } else if *codec_id == "A_OPUS" {
+                audio_packets.push(entry);
             }
         }
         crate::videos_info!(
-            "[videos] dispatching {} VP9 and {} Opus packets on separate workers",
+            "[videos] dispatching {} video and {} Opus packets on separate workers",
             video_packets.len(),
             audio_packets.len()
         );
@@ -583,6 +621,7 @@ fn start_webm_demux(state: Arc<FilterState>) {
     });
 }
 
+#[cfg(feature = "opus")]
 fn opus_frame_size(packet: &[u8]) -> Option<usize> {
     let toc = *packet.first()?;
     let config = (toc >> 3) as usize;
@@ -600,6 +639,18 @@ fn opus_frame_size(packet: &[u8]) -> Option<usize> {
     };
     let samples = frame_samples.checked_mul(count)?;
     (count != 0 && samples <= 5760).then_some(samples)
+}
+
+fn supported_video_codec(codec: &str) -> bool {
+    (cfg!(feature = "vp9") && codec == "V_VP9") || (cfg!(feature = "av1") && codec == "V_AV1")
+}
+
+fn subtype_for_codec(codec: &str) -> Option<GUID> {
+    match codec {
+        "V_VP9" if cfg!(feature = "vp9") => Some(fourcc(b"VP90")),
+        "V_AV1" if cfg!(feature = "av1") => Some(fourcc(b"AV01")),
+        _ => None,
+    }
 }
 
 fn process_codec_input(
@@ -649,61 +700,111 @@ fn process_codec_input(
             #[cfg(not(feature = "opus"))]
             return Err(Error::from_hresult(E_NOTIMPL));
         }
-        FilterKind::Vp9Decoder => {
+        FilterKind::VideoDecoder => {
+            let subtype = *state.video_subtype.lock().unwrap();
+            let mut frames: Vec<(usize, usize, Vec<u8>)> = Vec::new();
             #[cfg(feature = "vp9")]
-            {
-                #[cfg(feature = "log")]
-                let decode_started = std::time::Instant::now();
+            if subtype == Some(fourcc(b"VP90")) {
                 let mut decoder = state.vp9.lock().unwrap();
                 if decoder.is_none() {
                     let (width, height) = state.video_dimensions.lock().unwrap().unwrap_or((0, 0));
                     *decoder = Some(crate::vp9::Vp9Decoder::new_for_dimensions(width, height));
                 }
-                let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     decoder
                         .as_mut()
                         .unwrap()
                         .decode_packet_timed(bytes, input_time)
                 }));
-                let frames = match decoded {
-                    Ok(Ok(frames)) => frames,
-                    Ok(Err(_error)) => {
-                        crate::videos_error!("[videos] VP9 decode error: {_error}");
+                match result {
+                    Ok(Ok(decoded)) => {
+                        frames.extend(decoded.into_iter().map(|f| (f.width, f.height, f.bgra)))
+                    }
+                    Ok(Err(error)) => {
+                        crate::videos_error!("[videos] VP9 decode error: {error}");
                         return Err(Error::from_hresult(E_FAIL));
                     }
                     Err(_) => {
                         crate::videos_error!("[videos] panic in VP9 decoder");
                         return Err(Error::from_hresult(E_FAIL));
                     }
-                };
-                #[cfg(feature = "log")]
-                let decode_elapsed_ms = decode_started.elapsed().as_millis();
-                let output = state
-                    .pins
-                    .iter()
-                    .find(|pin| pin.spec.id == "Output")
-                    .ok_or_else(|| Error::from_hresult(E_FAIL))?;
-                for frame in frames {
-                    let number = output.delivered_samples.load(Ordering::Relaxed);
-                    if number == 0 || number % 300 == 0 {
-                        crate::videos_log!(
-                            "[videos] VP9 frame {} decoded in {} ms: {}x{}, {} bytes; negotiated={:?}",
-                            number + 1,
-                            decode_elapsed_ms,
-                            frame.width,
-                            frame.height,
-                            frame.bgra.len(),
-                            *state.video_dimensions.lock().unwrap()
-                        );
-                    }
-                    deliver_sample(output, &frame.bgra, input_time, true)?;
                 }
             }
-            #[cfg(not(feature = "vp9"))]
-            return Err(Error::from_hresult(E_NOTIMPL));
+            #[cfg(feature = "av1")]
+            if subtype == Some(fourcc(b"AV01")) {
+                let mut decoder = state.av1.lock().unwrap();
+                if decoder.is_none() {
+                    *decoder = Some(crate::av1::Av1Decoder::new().map_err(|error| {
+                        crate::videos_error!("[videos] failed to initialize AV1 decoder: {error}");
+                        Error::from_hresult(E_FAIL)
+                    })?);
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decoder.as_mut().unwrap().decode_packet(bytes)
+                }));
+                match result {
+                    Ok(Ok(decoded)) => {
+                        frames.extend(decoded.into_iter().map(|f| (f.width, f.height, f.bgra)))
+                    }
+                    Ok(Err(error)) => {
+                        crate::videos_error!("[videos] AV1 decode error: {error}");
+                        return Err(Error::from_hresult(E_FAIL));
+                    }
+                    Err(_) => {
+                        crate::videos_error!("[videos] panic in AV1 decoder");
+                        return Err(Error::from_hresult(E_FAIL));
+                    }
+                }
+            }
+            if frames.is_empty()
+                && subtype.is_none_or(|id| id != fourcc(b"VP90") && id != fourcc(b"AV01"))
+            {
+                crate::videos_error!("[videos] unsupported negotiated video subtype: {subtype:?}");
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
+            let output = state
+                .pins
+                .iter()
+                .find(|pin| pin.spec.id == "Output")
+                .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            for (width, height, bgra) in frames {
+                let _dimensions = (width, height);
+                crate::videos_log!(
+                    "[videos] decoded video frame {}: {}x{}, {} bytes",
+                    output.delivered_samples.load(Ordering::Relaxed) + 1,
+                    width,
+                    height,
+                    bgra.len()
+                );
+                deliver_sample(output, &bgra, input_time, true)?;
+            }
         }
         FilterKind::WebmSplitter => {}
         FilterKind::DisabledAudio => {}
+    }
+    Ok(())
+}
+
+#[cfg(feature = "av1")]
+fn flush_av1_decoder(state: &FilterState) -> windows::core::Result<()> {
+    if *state.video_subtype.lock().unwrap() != Some(fourcc(b"AV01")) {
+        return Ok(());
+    }
+    let mut decoder = state.av1.lock().unwrap();
+    let Some(decoder) = decoder.as_mut() else {
+        return Ok(());
+    };
+    let frames = decoder.flush().map_err(|error| {
+        crate::videos_error!("[videos] AV1 flush error: {error}");
+        Error::from_hresult(E_FAIL)
+    })?;
+    let output = state
+        .pins
+        .iter()
+        .find(|pin| pin.spec.id == "Output")
+        .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+    for frame in frames {
+        deliver_sample(output, &frame.bgra, None, true)?;
     }
     Ok(())
 }
@@ -1066,9 +1167,13 @@ impl IPin_Impl for PinCom_Impl {
                         return Err(Error::from_hresult(E_FAIL));
                     }
                 };
-                if let Some(track) = file.tracks.iter().find(|track| track.codec_id == "V_VP9") {
+                if let Some(track) = file
+                    .tracks
+                    .iter()
+                    .find(|track| supported_video_codec(&track.codec_id))
+                {
                     let (Some(width), Some(height)) = (track.width, track.height) else {
-                        crate::videos_error!("[videos] VP9 track has no pixel dimensions");
+                        crate::videos_error!("[videos] video track has no pixel dimensions");
                         return Err(Error::from_hresult(E_INVALIDARG));
                     };
                     let (width, height) = (
@@ -1084,7 +1189,13 @@ impl IPin_Impl for PinCom_Impl {
                         .upgrade()
                         .ok_or_else(|| Error::from_hresult(E_FAIL))?;
                     *owner.video_dimensions.lock().unwrap() = Some((width, height));
-                    crate::videos_info!("[videos] WebM VP9 dimensions: {width}x{height}");
+                    let subtype = subtype_for_codec(&track.codec_id)
+                        .ok_or_else(|| Error::from_hresult(E_NOTIMPL))?;
+                    *owner.video_subtype.lock().unwrap() = Some(subtype);
+                    crate::videos_info!(
+                        "[videos] WebM {} dimensions: {width}x{height}",
+                        track.codec_id
+                    );
                 }
                 *self.state.received.lock().unwrap() = bytes;
                 let _ = available;
@@ -1104,17 +1215,22 @@ impl IPin_Impl for PinCom_Impl {
         if self.state.spec.id == "Input"
             && matches!(
                 self.state.owner.upgrade().map(|owner| owner.kind),
-                Some(FilterKind::Vp9Decoder)
+                Some(FilterKind::VideoDecoder)
             )
         {
-            if let Some(FormatKind::Vp9 { width, height }) = media_format_from_type(mt) {
+            if let Some(FormatKind::CompressedVideo { width, height }) = media_format_from_type(mt)
+            {
                 let owner = self
                     .state
                     .owner
                     .upgrade()
                     .ok_or_else(|| Error::from_hresult(E_FAIL))?;
                 *owner.video_dimensions.lock().unwrap() = Some((width, height));
-                crate::videos_info!("[videos] VP9 decoder negotiated {width}x{height}");
+                *owner.video_subtype.lock().unwrap() = Some(mt.subtype);
+                crate::videos_info!(
+                    "[videos] video decoder negotiated {:?} at {width}x{height}",
+                    mt.subtype
+                );
             } else {
                 crate::videos_error!("[videos] VP9 media type format block was not recognized");
             }
@@ -1246,9 +1362,13 @@ impl IPin_Impl for PinCom_Impl {
             FilterKind::WebmSplitter if self.state.spec.direction == PINDIR_INPUT => {
                 start_webm_demux(owner)
             }
-            FilterKind::Vp9Decoder | FilterKind::OpusDecoder
+            FilterKind::VideoDecoder | FilterKind::OpusDecoder
                 if self.state.spec.direction == PINDIR_INPUT =>
             {
+                #[cfg(feature = "av1")]
+                if matches!(owner.kind, FilterKind::VideoDecoder) {
+                    flush_av1_decoder(&owner)?;
+                }
                 send_eos(&owner)
             }
             _ => {}
@@ -1312,7 +1432,7 @@ impl IMemInputPin_Impl for PinCom_Impl {
                 FilterKind::WebmSplitter => {
                     self.state.received.lock().unwrap().extend_from_slice(bytes)
                 }
-                FilterKind::Vp9Decoder | FilterKind::OpusDecoder => {
+                FilterKind::VideoDecoder | FilterKind::OpusDecoder => {
                     let mut start = 0i64;
                     let mut stop = 0i64;
                     let time = unsafe { sample.GetTime(&mut start, &mut stop) }
@@ -1372,8 +1492,8 @@ impl IEnumMediaTypes_Impl for MediaTypeEnumerator_Impl {
                     media_type.cbFormat,
                     media_type.pbFormat,
                     _dimensions.map(|format| match format {
-                        FormatKind::Vp9 { width, height } | FormatKind::Rgb32 { width, height } =>
-                            (width, height),
+                        FormatKind::CompressedVideo { width, height }
+                        | FormatKind::Rgb32 { width, height } => (width, height),
                         _ => (0, 0),
                     })
                 );
@@ -1425,7 +1545,7 @@ impl IEnumMediaTypes_Impl for MediaTypeEnumerator_Impl {
 fn make_media_type(spec: MediaSpec) -> windows::core::Result<AM_MEDIA_TYPE> {
     let (formattype, format, sample_size, fixed, temporal) = match spec.format {
         FormatKind::None => (GUID::zeroed(), None, 0, false, true),
-        FormatKind::Vp9 { width, height } | FormatKind::Rgb32 { width, height } => {
+        FormatKind::CompressedVideo { width, height } | FormatKind::Rgb32 { width, height } => {
             let rgb32 = matches!(spec.format, FormatKind::Rgb32 { .. });
             let image_size = width
                 .checked_mul(height)
@@ -1446,7 +1566,7 @@ fn make_media_type(spec: MediaSpec) -> windows::core::Result<AM_MEDIA_TYPE> {
                 biHeight: height as i32,
                 biPlanes: 1,
                 biBitCount: if rgb32 { 32 } else { 0 },
-                biCompression: if rgb32 { 0 } else { fourcc(b"VP90").data1 },
+                biCompression: if rgb32 { 0 } else { spec.subtype.data1 },
                 biSizeImage: image_size,
                 ..BITMAPINFOHEADER::default()
             };
@@ -1526,8 +1646,8 @@ fn media_format_from_type(mt: &AM_MEDIA_TYPE) -> Option<FormatKind> {
     }
     if mt.subtype == MEDIASUBTYPE_RGB32 {
         Some(FormatKind::Rgb32 { width, height })
-    } else if mt.subtype == fourcc(b"VP90") {
-        Some(FormatKind::Vp9 { width, height })
+    } else if mt.subtype == fourcc(b"VP90") || mt.subtype == fourcc(b"AV01") {
+        Some(FormatKind::CompressedVideo { width, height })
     } else {
         None
     }
@@ -1559,8 +1679,8 @@ pub(crate) fn create_filter(kind: FilterKind) -> *mut c_void {
 pub(crate) unsafe extern "C-unwind" fn splitter_factory(_format_data: *mut c_void) -> *mut c_void {
     create_filter(FilterKind::WebmSplitter)
 }
-pub(crate) unsafe extern "C-unwind" fn vp9_factory(_format_data: *mut c_void) -> *mut c_void {
-    create_filter(FilterKind::Vp9Decoder)
+pub(crate) unsafe extern "C-unwind" fn video_factory(_format_data: *mut c_void) -> *mut c_void {
+    create_filter(FilterKind::VideoDecoder)
 }
 pub(crate) unsafe extern "C-unwind" fn opus_factory(_format_data: *mut c_void) -> *mut c_void {
     #[cfg(feature = "opus")]

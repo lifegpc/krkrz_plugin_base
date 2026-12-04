@@ -36,6 +36,9 @@ pub mod webm;
 #[cfg(feature = "vp9")]
 pub mod vp9;
 
+#[cfg(feature = "av1")]
+pub mod av1;
+
 #[cfg(all(windows, feature = "vp9-d3d11"))]
 mod vp9_d3d11;
 
@@ -49,6 +52,7 @@ mod directshow;
 pub mod features {
     pub const WEBM: bool = cfg!(feature = "webm");
     pub const VP9: bool = cfg!(feature = "vp9");
+    pub const AV1: bool = cfg!(feature = "av1");
     pub const VP9_D3D11: bool = cfg!(feature = "vp9-d3d11");
     pub const OPUS: bool = cfg!(feature = "opus");
 }
@@ -56,7 +60,7 @@ pub mod features {
 #[cfg(windows)]
 static mut REF_COUNT_AT_LINK: tp_stub::tjs_int = 0;
 
-#[cfg(all(windows, feature = "webm", feature = "vp9"))]
+#[cfg(all(windows, feature = "webm", any(feature = "vp9", feature = "av1")))]
 static mut WEBM_FORMAT_GUID: windows::core::GUID =
     windows::core::GUID::from_u128(0x6ed33d7a_2b16_4f9d_8f13_fbd3cf8c32ff);
 
@@ -69,7 +73,7 @@ unsafe extern "system-unwind" fn v2_link(exporter: *mut tp_stub::iTVPFunctionExp
     crate::videos_log!("[videos] V2Link begin");
 
     // The graph requires video; audio may be omitted by the Opus feature.
-    #[cfg(all(feature = "webm", feature = "vp9"))]
+    #[cfg(all(feature = "webm", any(feature = "vp9", feature = "av1")))]
     unsafe {
         let extension = tp_stub::ttstr::from(".webm");
         crate::videos_info!("[videos] registering .webm DirectShow filters");
@@ -77,7 +81,7 @@ unsafe extern "system-unwind" fn v2_link(exporter: *mut tp_stub::iTVPFunctionExp
             &extension,
             (&raw mut WEBM_FORMAT_GUID).cast(),
             Some(directshow::splitter_factory),
-            Some(directshow::vp9_factory),
+            Some(directshow::video_factory),
             Some(directshow::opus_factory),
             std::ptr::null_mut(),
         );
@@ -98,14 +102,14 @@ unsafe extern "system-unwind" fn v2_unlink() -> i32 {
         return tp_stub::TJS_E_FAIL;
     }
 
-    #[cfg(all(feature = "webm", feature = "vp9"))]
+    #[cfg(all(feature = "webm", any(feature = "vp9", feature = "av1")))]
     unsafe {
         let extension = tp_stub::ttstr::from(".webm");
         tp_stub::TVPUnregisterDSVideoCodec(
             &extension,
             (&raw mut WEBM_FORMAT_GUID).cast(),
             Some(directshow::splitter_factory),
-            Some(directshow::vp9_factory),
+            Some(directshow::video_factory),
             Some(directshow::opus_factory),
             std::ptr::null_mut(),
         );

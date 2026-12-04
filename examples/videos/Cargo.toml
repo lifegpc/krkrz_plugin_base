@@ -9,10 +9,11 @@ crate-type = ["cdylib"]
 
 [features]
 d3d11 = ["vp9-d3d11"]
-default = ["webm", "vp9", "opus"]
+default = ["webm", "vp9", "av1", "opus"]
 log = []
 webm = []
 vp9 = ["dep:rvp9-decoder", "dep:rvp9-core"]
+av1 = ["dep:dav1d-sys"]
 opus = ["dep:opus-rs"]
 vp9-d3d11 = [
     "vp9",
@@ -26,6 +27,7 @@ vp9-d3d11 = [
 krkrz_plugin_base = { path = "../../", default-features = false, features = ["com"] }
 rvp9-decoder = { version = "0.2.0-alpha.3", optional = true }
 rvp9-core = { version = "0.2.0-alpha.3", optional = true }
+dav1d-sys = { version = "0.8.3", optional = true }
 opus-rs = { version = "0.1.42", optional = true }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_DirectShow", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
 windows-core = "0.62"

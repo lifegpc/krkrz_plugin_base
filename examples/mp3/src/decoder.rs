@@ -1,7 +1,6 @@
 //! Streaming MP3 decoding and sample-position seeking.
 
-use std::io::{Cursor, Read};
-use std::sync::Arc;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use krkrz_plugin_base::com::IStreamWrapper;
 use puremp3::{Frame, Mp3Decoder};
@@ -13,32 +12,26 @@ pub struct AudioFormat {
     pub channels: u32,
 }
 
-/// Playback state used by the TSS COM decoder. The compressed source is kept
-/// in memory so seeking can rebuild decoder history, including the MP3 bit
-/// reservoir, without requiring IStream::Clone (which TVP streams do not
-/// implement).
-pub(crate) struct Mp3Playback {
-    source: Arc<[u8]>,
-    decoder: Mp3Decoder<Cursor<Arc<[u8]>>>,
+/// Playback state used by the TSS COM decoder. Streams compressed bytes on
+/// demand from the underlying TVP `IStream` and seeks by rewinding the stream
+/// and replaying frames to preserve MP3 bit-reservoir state.
+pub(crate) struct Mp3Playback<R: Read = BufReader<IStreamWrapper>> {
+    decoder: Option<Mp3Decoder<R>>,
     frame: Option<Frame>,
     frame_offset: usize,
     format: AudioFormat,
     ended: bool,
 }
 
-impl Mp3Playback {
+impl Mp3Playback<BufReader<IStreamWrapper>> {
     pub(crate) fn new(stream: IStream) -> Result<Self, ()> {
-        let mut stream = IStreamWrapper(stream);
-        let mut compressed = Vec::new();
-        stream.read_to_end(&mut compressed).map_err(|_| ())?;
-        if compressed.is_empty() {
-            return Err(());
-        }
-        Self::from_source(Arc::from(compressed))
+        Self::from_reader(BufReader::new(IStreamWrapper(stream)))
     }
+}
 
-    fn from_source(source: Arc<[u8]>) -> Result<Self, ()> {
-        let mut decoder = Mp3Decoder::new(Cursor::new(Arc::clone(&source)));
+impl<R: Read + Seek> Mp3Playback<R> {
+    fn from_reader(reader: R) -> Result<Self, ()> {
+        let mut decoder = Mp3Decoder::new(reader);
         let frame = decoder.next_frame().map_err(|_| ())?;
         let format = AudioFormat {
             sample_rate: frame.header.sample_rate.hz(),
@@ -49,8 +42,7 @@ impl Mp3Playback {
         }
 
         Ok(Self {
-            source,
-            decoder,
+            decoder: Some(decoder),
             frame: Some(frame),
             frame_offset: 0,
             format,
@@ -65,6 +57,9 @@ impl Mp3Playback {
     /// Fill `output` with interleaved PCM16 samples and return the number of
     /// sample frames written. A sample frame contains one value per channel.
     pub(crate) fn render(&mut self, output: &mut [i16]) -> Result<usize, ()> {
+        if self.decoder.is_none() {
+            return Err(());
+        }
         let channels = self.format.channels as usize;
         if output.len() % channels != 0 {
             return Err(());
@@ -125,10 +120,23 @@ impl Mp3Playback {
     /// Reset from the start and decode/discard up to an interleaved sample
     /// frame. Replaying from the beginning preserves MP3 reservoir state.
     pub(crate) fn seek(&mut self, sample_position: u64) -> Result<(), ()> {
-        let mut replacement = Self::from_source(Arc::clone(&self.source))?;
-        replacement.skip_to(sample_position)?;
-        *self = replacement;
-        Ok(())
+        let decoder = self.decoder.take().ok_or(())?;
+        let mut reader = decoder.into_inner();
+        reader.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+
+        let mut decoder = Mp3Decoder::new(reader);
+        let frame = decoder.next_frame().map_err(|_| ())?;
+        if frame.header.sample_rate.hz() != self.format.sample_rate
+            || frame.header.channels.num_channels() as u32 != self.format.channels
+        {
+            return Err(());
+        }
+
+        self.decoder = Some(decoder);
+        self.frame = Some(frame);
+        self.frame_offset = 0;
+        self.ended = false;
+        self.skip_to(sample_position)
     }
 
     fn skip_to(&mut self, target: u64) -> Result<(), ()> {
@@ -166,7 +174,8 @@ impl Mp3Playback {
     }
 
     fn next_frame(&mut self) -> Option<Frame> {
-        match self.decoder.next_frame() {
+        let decoder = self.decoder.as_mut()?;
+        match decoder.next_frame() {
             Ok(frame) => Some(frame),
             // puremp3 reports end-of-stream and malformed trailing data via
             // the same error type. Match its `frames()` iterator behavior and

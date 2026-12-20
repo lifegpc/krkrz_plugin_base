@@ -54,6 +54,8 @@ jobs:
       #   run: |
       #     curl.exe "https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe" -o "rustup-init.exe" && ./rustup-init.exe --default-toolchain nightly -y && rm rustup-init.exe
       - name: Document
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
         run: |
           cargo doc --features unstable -vv || exit 1
       - name: Add index files

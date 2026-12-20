@@ -2,12 +2,36 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
+static MAIN_THREAD_ID: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+#[cfg(windows)]
+static LOG_EXECUTOR: std::sync::Mutex<Option<krkrz_plugin_base::AsyncExecutor>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn log_message(args: std::fmt::Arguments<'_>) {
+    #[cfg(windows)]
+    {
+        if MAIN_THREAD_ID.get() == Some(&std::thread::current().id()) {
+            krkrz_plugin_base::log!("{}", args);
+        } else if let Some(exec) = LOG_EXECUTOR.lock().unwrap().clone() {
+            let msg = args.to_string();
+            exec.spawn(move || {
+                krkrz_plugin_base::log(&msg);
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        krkrz_plugin_base::log!("{}", args);
+    }
+}
+
 #[macro_export]
 macro_rules! videos_log {
     ($($arg:tt)*) => {{
         #[cfg(feature = "log")]
         {
-            krkrz_plugin_base::log!($($arg)*);
+            $crate::log_message(format_args!($($arg)*));
         }
     }};
 }
@@ -16,7 +40,7 @@ macro_rules! videos_log {
 #[macro_export]
 macro_rules! videos_info {
     ($($arg:tt)*) => {{
-        krkrz_plugin_base::log!($($arg)*);
+        $crate::log_message(format_args!($($arg)*));
     }};
 }
 
@@ -24,7 +48,7 @@ macro_rules! videos_info {
 #[macro_export]
 macro_rules! videos_error {
     ($($arg:tt)*) => {{
-        krkrz_plugin_base::log!($($arg)*);
+        $crate::log_message(format_args!($($arg)*));
     }};
 }
 
@@ -126,8 +150,12 @@ static mut WEBM_FORMAT_GUID: windows::core::GUID =
 #[cfg(windows)]
 #[unsafe(export_name = "V2Link")]
 unsafe extern "system-unwind" fn v2_link(exporter: *mut tp_stub::iTVPFunctionExporter) -> i32 {
+    let _ = MAIN_THREAD_ID.set(std::thread::current().id());
     unsafe {
         tp_stub::TVPInitImportStub(exporter);
+    }
+    if let Ok(exec) = krkrz_plugin_base::AsyncExecutor::try_new() {
+        *LOG_EXECUTOR.lock().unwrap() = Some(exec);
     }
     crate::videos_log!("[videos] V2Link begin");
 
@@ -173,6 +201,7 @@ unsafe extern "system-unwind" fn v2_unlink() -> i32 {
             std::ptr::null_mut(),
         );
     }
+    *LOG_EXECUTOR.lock().unwrap() = None;
     unsafe {
         tp_stub::TVPUninitImportStub();
     }

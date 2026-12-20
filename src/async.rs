@@ -400,6 +400,14 @@ impl AsyncExecutor {
         unsafe { GetCurrentThreadId() == self.inner.window_thread_id }
     }
 
+    /// Schedules `script` to run on the krkrz window thread without awaiting a result.
+    pub fn spawn<F>(&self, script: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.inner.shared.enqueue(Box::new(script));
+    }
+
     /// Executes `script` on the krkrz window thread and awaits its return value.
     ///
     /// The closure is scheduled via the window thread's event queue (`TVPPostEvent`)

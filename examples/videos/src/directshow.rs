@@ -1049,6 +1049,7 @@ fn seeking_get_current_position(state: &FilterState) -> windows::core::Result<i6
 
 fn seeking_set_positions(
     state: &Arc<FilterState>,
+    pin_id: Option<&'static str>,
     current: *mut i64,
     current_flags: u32,
     stop: *mut i64,
@@ -1074,6 +1075,15 @@ fn seeking_set_positions(
     let cur_mode = current_flags & AM_SEEKING_PositioningBitsMask.0 as u32;
     let stop_mode = stop_flags & AM_SEEKING_PositioningBitsMask.0 as u32;
     let duration = seeking_get_duration(state).unwrap_or(0);
+
+    // When both Video and Audio output pins are connected, FilterGraph calls
+    // SetPositions on each renderer. Let the primary (Video) pin drive the
+    // splitter flush/restart so Audio's call does not re-flush Video mid-preroll.
+    let video_connected = state
+        .pins
+        .iter()
+        .any(|p| p.spec.id == "Video" && p.peer.lock().unwrap().is_some());
+    let skip_restart = pin_id == Some("Audio") && video_connected;
 
     let new_current = match cur_mode {
         0 => None,
@@ -1131,62 +1141,71 @@ fn seeking_set_positions(
         _ => return Err(Error::from_hresult(E_INVALIDARG)),
     };
 
-    if let Some(s) = new_stop {
-        *state.stop_position.lock().unwrap() = s;
+    if !skip_restart {
+        if let Some(s) = new_stop {
+            *state.stop_position.lock().unwrap() = s;
+        }
     }
 
-    let effective_stop = state.stop_position.lock().unwrap().unwrap_or(i64::MAX);
+    crate::videos_log!(
+        "[videos] SetPositions pin={:?} cur_mode={} stop_mode={} target={:.3}s skip_restart={}",
+        pin_id,
+        cur_mode,
+        stop_mode,
+        effective_current as f64 / 10_000_000.0,
+        skip_restart
+    );
 
     if let Some(position) = new_current {
-        *state.seek_position.lock().unwrap() = position;
-        let filter_state = *state.state.lock().unwrap();
-        let was_running = state.demux_started.load(Ordering::Acquire);
-        if was_running {
-            state.stop_requested.store(true, Ordering::Release);
-            for pin in &state.pins {
-                if pin.spec.direction == PINDIR_OUTPUT {
-                    if let Some(peer) = pin.peer.lock().unwrap().clone() {
-                        unsafe {
-                            let _ = peer.BeginFlush();
+        if !skip_restart {
+            *state.seek_position.lock().unwrap() = position;
+            let filter_state = *state.state.lock().unwrap();
+            let was_running = state.demux_started.load(Ordering::Acquire);
+            if was_running {
+                state.stop_requested.store(true, Ordering::Release);
+                for pin in &state.pins {
+                    if pin.spec.direction == PINDIR_OUTPUT {
+                        if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                            unsafe {
+                                let _ = peer.BeginFlush();
+                            }
                         }
                     }
                 }
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while state.demux_started.load(Ordering::Acquire)
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            if state.demux_started.load(Ordering::Acquire) {
-                return Err(Error::from_hresult(E_FAIL));
-            }
-            for pin in &state.pins {
-                if pin.spec.direction == PINDIR_OUTPUT {
-                    if let Some(peer) = pin.peer.lock().unwrap().clone() {
-                        unsafe {
-                            let _ = peer.EndFlush();
-                            let _ = peer.NewSegment(position, effective_stop, 1.0);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while state.demux_started.load(Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if state.demux_started.load(Ordering::Acquire) {
+                    return Err(Error::from_hresult(E_FAIL));
+                }
+                for pin in &state.pins {
+                    if pin.spec.direction == PINDIR_OUTPUT {
+                        if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                            unsafe {
+                                let _ = peer.EndFlush();
+                            }
                         }
                     }
                 }
-            }
-            if filter_state != State_Stopped {
+                if filter_state != State_Stopped {
+                    start_webm_demux(state.clone());
+                }
+            } else if filter_state != State_Stopped {
+                for pin in &state.pins {
+                    if pin.spec.direction == PINDIR_OUTPUT {
+                        if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                            unsafe {
+                                let _ = peer.BeginFlush();
+                                let _ = peer.EndFlush();
+                            }
+                        }
+                    }
+                }
                 start_webm_demux(state.clone());
             }
-        } else if filter_state != State_Stopped {
-            for pin in &state.pins {
-                if pin.spec.direction == PINDIR_OUTPUT {
-                    if let Some(peer) = pin.peer.lock().unwrap().clone() {
-                        unsafe {
-                            let _ = peer.BeginFlush();
-                            let _ = peer.EndFlush();
-                            let _ = peer.NewSegment(position, effective_stop, 1.0);
-                        }
-                    }
-                }
-            }
-            start_webm_demux(state.clone());
         }
     }
 
@@ -1270,7 +1289,7 @@ impl IMediaSeeking_Impl for FilterCom_Impl {
         stop: *mut i64,
         stop_flags: u32,
     ) -> windows::core::Result<()> {
-        seeking_set_positions(&self.state, current, current_flags, stop, stop_flags)
+        seeking_set_positions(&self.state, None, current, current_flags, stop, stop_flags)
     }
     fn GetPositions(&self, current: *mut i64, stop: *mut i64) -> windows::core::Result<()> {
         if !current.is_null() {
@@ -2057,7 +2076,14 @@ impl IMediaSeeking_Impl for PinCom_Impl {
             .owner
             .upgrade()
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
-        seeking_set_positions(&owner, current, current_flags, stop, stop_flags)
+        seeking_set_positions(
+            &owner,
+            Some(self.state.spec.id),
+            current,
+            current_flags,
+            stop,
+            stop_flags,
+        )
     }
     fn GetPositions(&self, current: *mut i64, stop: *mut i64) -> windows::core::Result<()> {
         if self.state.spec.direction != PINDIR_OUTPUT {

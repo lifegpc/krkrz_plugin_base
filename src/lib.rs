@@ -35,6 +35,9 @@ pub use value::TJSVariant;
 /// Log message to TVP
 ///
 /// Line break is not needed at the end of message.
+///
+/// This function should only be called on the main (window) thread; calling it
+/// from a background thread may cause the TJS `onLog` callback to fail.
 pub fn log(msg: &str) {
     let s = msg.into();
     unsafe { TVPAddLog(&s) };
@@ -43,6 +46,9 @@ pub fn log(msg: &str) {
 /// `print` like macro to log message to TVP
 ///
 /// Line break is not needed at the end of message.
+///
+/// This macro should only be called on the main (window) thread; calling it
+/// from a background thread may cause the TJS `onLog` callback to fail.
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {

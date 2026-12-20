@@ -14,7 +14,7 @@ use windows::Win32::Media::DirectShow::*;
 use windows::Win32::Media::IReferenceClock;
 use windows::Win32::Media::MediaFoundation::{
     AM_MEDIA_TYPE, FORMAT_VideoInfo, FORMAT_WaveFormatEx, MEDIASUBTYPE_PCM, MEDIASUBTYPE_RGB32,
-    MEDIATYPE_Audio, MEDIATYPE_Stream, MEDIATYPE_Video,
+    MEDIATYPE_Audio, MEDIATYPE_Stream, MEDIATYPE_Video, TIME_FORMAT_MEDIA_TIME,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, IPersist_Impl,
@@ -95,6 +95,13 @@ struct FilterState {
     pull_source: AtomicBool,
     demux_started: AtomicBool,
     stop_requested: AtomicBool,
+    seek_position: Mutex<i64>,
+    stop_position: Mutex<Option<i64>>,
+    seek_lock: Mutex<()>,
+    #[cfg(feature = "webm")]
+    webm_source: Mutex<Option<Arc<dyn crate::RandomAccessReader + Send + Sync>>>,
+    #[cfg(feature = "webm")]
+    webm_index: Mutex<Option<Arc<crate::webm::WebmFile>>>,
     #[cfg(feature = "vp9")]
     vp9: Mutex<Option<crate::vp9::Vp9Decoder>>,
     #[cfg(feature = "av1")]
@@ -306,6 +313,13 @@ fn filter_state(kind: FilterKind) -> Arc<FilterState> {
         pull_source: AtomicBool::new(false),
         demux_started: AtomicBool::new(false),
         stop_requested: AtomicBool::new(false),
+        seek_position: Mutex::new(0),
+        stop_position: Mutex::new(None),
+        seek_lock: Mutex::new(()),
+        #[cfg(feature = "webm")]
+        webm_source: Mutex::new(None),
+        #[cfg(feature = "webm")]
+        webm_index: Mutex::new(None),
         #[cfg(feature = "vp9")]
         vp9: Mutex::new(None),
         #[cfg(feature = "av1")]
@@ -475,37 +489,105 @@ fn send_eos(state: &FilterState) {
     }
 }
 
+#[cfg(feature = "webm")]
+struct AsyncReaderSource {
+    reader: Mutex<IAsyncReader>,
+    len: u64,
+}
+
+#[cfg(feature = "webm")]
+unsafe impl Send for AsyncReaderSource {}
+#[cfg(feature = "webm")]
+unsafe impl Sync for AsyncReaderSource {}
+
+#[cfg(feature = "webm")]
+impl crate::RandomAccessReader for AsyncReaderSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        if end > self.len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        let reader = self.reader.lock().unwrap();
+        let mut pos = offset;
+        for chunk in buf.chunks_mut(1024 * 1024) {
+            let pos_i64 = i64::try_from(pos)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            unsafe {
+                reader
+                    .SyncRead(pos_i64, chunk)
+                    .map_err(|err| std::io::Error::other(err.message()))?;
+            }
+            pos += chunk.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "webm")]
+type SharedWebmSource = Arc<dyn crate::RandomAccessReader + Send + Sync>;
+
+#[cfg(feature = "webm")]
+fn ensure_webm_loaded(
+    state: &FilterState,
+) -> windows::core::Result<(SharedWebmSource, Arc<crate::webm::WebmFile>)> {
+    if let (Some(source), Some(file)) = (
+        state.webm_source.lock().unwrap().clone(),
+        state.webm_index.lock().unwrap().clone(),
+    ) {
+        return Ok((source, file));
+    }
+    let input = state
+        .pins
+        .iter()
+        .find(|pin| pin.spec.id == "Input")
+        .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+    let raw = std::mem::take(&mut *input.received.lock().unwrap());
+    if raw.is_empty() {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::webm::WebmFile::parse(&raw)
+    }));
+    let file = match parsed {
+        Ok(Ok(file)) => Arc::new(file),
+        Ok(Err(_error)) => {
+            crate::videos_error!("[videos] WebM parse error: {_error:?}");
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        Err(_) => {
+            crate::videos_error!("[videos] panic while parsing WebM");
+            return Err(Error::from_hresult(E_FAIL));
+        }
+    };
+    let source: SharedWebmSource = Arc::new(raw);
+    *state.webm_source.lock().unwrap() = Some(source.clone());
+    *state.webm_index.lock().unwrap() = Some(file.clone());
+    Ok((source, file))
+}
+
 fn process_webm(state: &FilterState) -> windows::core::Result<()> {
     #[cfg(feature = "webm")]
     {
-        let input = state
-            .pins
-            .iter()
-            .find(|pin| pin.spec.id == "Input")
-            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
-        let bytes = std::mem::take(&mut *input.received.lock().unwrap());
+        let (source, file) = ensure_webm_loaded(state)?;
         crate::videos_log!(
-            "[videos] WebM demux starting with {} source bytes",
-            bytes.len()
+            "[videos] WebM demux starting with {} source bytes, {} clusters",
+            source.len(),
+            file.clusters.len()
         );
-        let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::webm::WebmFile::parse(&bytes)
-        }));
-        let file = match parsed {
-            Ok(Ok(file)) => file,
-            Ok(Err(_error)) => {
-                crate::videos_error!("[videos] WebM parse error: {_error:?}");
-                return Err(Error::from_hresult(E_FAIL));
-            }
-            Err(_) => {
-                crate::videos_error!("[videos] panic while parsing WebM");
-                return Err(Error::from_hresult(E_FAIL));
-            }
-        };
         crate::videos_info!(
-            "[videos] WebM parsed: {} tracks, {} packets",
+            "[videos] WebM indexed: {} tracks, {} clusters, duration={:.3}s",
             file.tracks.len(),
-            file.packets.len()
+            file.clusters.len(),
+            file.duration_ns as f64 / 1_000_000_000.0
         );
         for _track in &file.tracks {
             crate::videos_info!(
@@ -520,44 +602,83 @@ fn process_webm(state: &FilterState) -> windows::core::Result<()> {
         let selected_video = file.tracks.iter().find(|track| {
             track.kind == crate::webm::TrackKind::Video && supported_video_codec(&track.codec_id)
         });
-        let selected_video_number = selected_video.map(|track| track.number);
-        let tracks = file
+        let selected_audio = file
             .tracks
             .iter()
-            .map(|track| {
-                (
-                    track.number,
-                    (track.codec_id.as_str(), track.default_duration_ns),
-                )
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut video_packets = Vec::new();
-        let mut audio_packets = Vec::new();
-        for packet in file.packets {
-            let Some((codec_id, default_duration_ns)) = tracks.get(&packet.track_number) else {
-                continue;
-            };
-            let packet_track_number = packet.track_number;
-            let entry = (packet, default_duration_ns.unwrap_or(20_000_000));
-            if selected_video_number == Some(packet_track_number) {
-                video_packets.push(entry);
-            } else if *codec_id == "A_OPUS" {
-                audio_packets.push(entry);
+            .find(|track| track.codec_id == "A_OPUS");
+
+        let seek_pos = *state.seek_position.lock().unwrap();
+        let stop_pos = *state.stop_position.lock().unwrap();
+        let target_ns = seek_pos.saturating_mul(100);
+
+        let video_seek = selected_video
+            .map(|track| file.find_video_seek_point(&*source, track.number, target_ns))
+            .transpose()
+            .map_err(|_| Error::from_hresult(E_FAIL))?
+            .flatten();
+        let audio_seek = selected_audio
+            .map(|track| file.find_audio_seek_point(&*source, track.number, target_ns))
+            .transpose()
+            .map_err(|_| Error::from_hresult(E_FAIL))?
+            .flatten();
+
+        crate::videos_info!(
+            "[videos] seeking WebM to {:.3}s (video keyframe at {:.3}s)",
+            seek_pos as f64 / 10_000_000.0,
+            video_seek
+                .map(|sp| sp.timestamp_ns as f64 / 1_000_000_000.0)
+                .unwrap_or(0.0)
+        );
+
+        let segment_stop = stop_pos.unwrap_or(i64::MAX);
+        for pin in &state.pins {
+            if pin.spec.direction == PINDIR_OUTPUT {
+                if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                    unsafe {
+                        let _ = peer.NewSegment(seek_pos, segment_stop, 1.0);
+                    }
+                }
             }
         }
-        crate::videos_info!(
-            "[videos] dispatching {} video and {} Opus packets on separate workers",
-            video_packets.len(),
-            audio_packets.len()
-        );
+
         let (video_result, audio_result) = std::thread::scope(|scope| {
-            let video = scope.spawn(|| process_track_packets(state, "Video", video_packets));
-            let audio = scope.spawn(|| process_track_packets(state, "Audio", audio_packets));
+            let video = scope.spawn(|| {
+                if let Some(track) = selected_video {
+                    let reader = file.track_reader(&*source, track.number, video_seek);
+                    process_track_stream(
+                        state,
+                        "Video",
+                        reader,
+                        track.default_duration_ns.unwrap_or(20_000_000),
+                        seek_pos,
+                        stop_pos,
+                    )
+                } else {
+                    Ok(())
+                }
+            });
+            let audio = scope.spawn(|| {
+                if let Some(track) = selected_audio {
+                    let reader = file.track_reader(&*source, track.number, audio_seek);
+                    process_track_stream(
+                        state,
+                        "Audio",
+                        reader,
+                        track.default_duration_ns.unwrap_or(20_000_000),
+                        seek_pos,
+                        stop_pos,
+                    )
+                } else {
+                    Ok(())
+                }
+            });
             (video.join(), audio.join())
         });
         video_result.map_err(|_| Error::from_hresult(E_FAIL))??;
         audio_result.map_err(|_| Error::from_hresult(E_FAIL))??;
-        send_eos(state);
+        if !state.stop_requested.load(Ordering::Acquire) {
+            send_eos(state);
+        }
         Ok(())
     }
     #[cfg(not(feature = "webm"))]
@@ -568,10 +689,13 @@ fn process_webm(state: &FilterState) -> windows::core::Result<()> {
 }
 
 #[cfg(feature = "webm")]
-fn process_track_packets(
+fn process_track_stream<R: crate::RandomAccessReader + ?Sized>(
     state: &FilterState,
     output_id: &'static str,
-    packets: Vec<(crate::webm::Packet, u64)>,
+    mut reader: crate::webm::WebmTrackReader<'_, R>,
+    duration_ns: u64,
+    segment_start_100ns: i64,
+    stop_limit_100ns: Option<i64>,
 ) -> windows::core::Result<()> {
     let Some(output) = state.pins.iter().find(|pin| pin.spec.id == output_id) else {
         return Ok(());
@@ -583,10 +707,21 @@ fn process_track_packets(
         );
         return Ok(());
     }
-    for (index, (packet, duration_ns)) in packets.into_iter().enumerate() {
+    let duration = (duration_ns as i64 / 100).max(1);
+    let mut index = 0usize;
+    while let Some(packet) = reader
+        .next_packet()
+        .map_err(|_| Error::from_hresult(E_FAIL))?
+    {
         if state.stop_requested.load(Ordering::Acquire) {
             crate::videos_log!("[videos] {} track worker stopped", output_id);
             break;
+        }
+        let media_start = packet.timestamp_ns / 100;
+        if let Some(stop_limit) = stop_limit_100ns {
+            if media_start >= stop_limit {
+                break;
+            }
         }
         if index == 0 {
             crate::videos_log!(
@@ -596,8 +731,8 @@ fn process_track_packets(
                 packet.keyframe
             );
         }
-        let start = packet.timestamp_ns / 100;
-        let duration = (duration_ns as i64 / 100).max(1);
+        index += 1;
+        let start = media_start.saturating_sub(segment_start_100ns);
         let stop = start.saturating_add(duration);
         deliver_sample(output, &packet.data, Some((start, stop)), packet.keyframe)?;
     }
@@ -618,6 +753,7 @@ fn start_webm_demux(state: Arc<FilterState>) {
             Ok(Err(_error)) => crate::videos_error!("[videos] WebM demux worker failed: {_error}"),
             Err(_) => crate::videos_error!("[videos] panic in WebM demux worker"),
         }
+        state.demux_started.store(false, Ordering::Release);
     });
 }
 
@@ -776,7 +912,10 @@ fn process_codec_input(
                     height,
                     bgra.len()
                 );
-                deliver_sample(output, &bgra, input_time, true)?;
+                let should_present = input_time.map(|(start, _)| start >= 0).unwrap_or(true);
+                if should_present {
+                    deliver_sample(output, &bgra, input_time, true)?;
+                }
             }
         }
         FilterKind::WebmSplitter => {}
@@ -809,9 +948,370 @@ fn flush_av1_decoder(state: &FilterState) -> windows::core::Result<()> {
     Ok(())
 }
 
-#[implement(IBaseFilter, IMediaFilter)]
+fn upstream_seeking(state: &FilterState) -> windows::core::Result<IMediaSeeking> {
+    let input = state
+        .pins
+        .iter()
+        .find(|pin| pin.spec.direction == PINDIR_INPUT)
+        .ok_or_else(|| Error::from_hresult(E_NOTIMPL))?;
+    let peer = input
+        .peer
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| Error::from_hresult(VFW_E_NOT_CONNECTED))?;
+    peer.cast::<IMediaSeeking>()
+}
+
+fn seeking_get_capabilities(state: &FilterState) -> windows::core::Result<u32> {
+    match state.kind {
+        FilterKind::WebmSplitter => Ok(AM_SEEKING_CanSeekAbsolute.0 as u32
+            | AM_SEEKING_CanSeekForwards.0 as u32
+            | AM_SEEKING_CanSeekBackwards.0 as u32
+            | AM_SEEKING_CanGetCurrentPos.0 as u32
+            | AM_SEEKING_CanGetDuration.0 as u32
+            | AM_SEEKING_CanGetStopPos.0 as u32),
+        FilterKind::VideoDecoder | FilterKind::OpusDecoder => {
+            let upstream = upstream_seeking(state)?;
+            unsafe { upstream.GetCapabilities() }
+        }
+        FilterKind::DisabledAudio => Ok(0),
+    }
+}
+
+fn seeking_check_capabilities(
+    state: &FilterState,
+    capabilities: *mut u32,
+) -> windows::core::Result<()> {
+    if capabilities.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+    let supported = seeking_get_capabilities(state)?;
+    let requested = unsafe { *capabilities };
+    unsafe {
+        *capabilities &= supported;
+    }
+    if requested & !supported == 0 {
+        Ok(())
+    } else {
+        Err(Error::from_hresult(S_FALSE))
+    }
+}
+
+fn seeking_get_duration(state: &FilterState) -> windows::core::Result<i64> {
+    match state.kind {
+        FilterKind::WebmSplitter => {
+            #[cfg(feature = "webm")]
+            {
+                let (_, file) = ensure_webm_loaded(state)?;
+                Ok(file.duration_ns / 100)
+            }
+            #[cfg(not(feature = "webm"))]
+            {
+                Err(Error::from_hresult(E_NOTIMPL))
+            }
+        }
+        FilterKind::VideoDecoder | FilterKind::OpusDecoder => {
+            let upstream = upstream_seeking(state)?;
+            unsafe { upstream.GetDuration() }
+        }
+        FilterKind::DisabledAudio => Err(Error::from_hresult(E_NOTIMPL)),
+    }
+}
+
+fn seeking_get_stop_position(state: &FilterState) -> windows::core::Result<i64> {
+    match state.kind {
+        FilterKind::WebmSplitter => {
+            if let Some(stop) = *state.stop_position.lock().unwrap() {
+                Ok(stop)
+            } else {
+                seeking_get_duration(state)
+            }
+        }
+        FilterKind::VideoDecoder | FilterKind::OpusDecoder => {
+            let upstream = upstream_seeking(state)?;
+            unsafe { upstream.GetStopPosition() }
+        }
+        FilterKind::DisabledAudio => Err(Error::from_hresult(E_NOTIMPL)),
+    }
+}
+
+fn seeking_get_current_position(state: &FilterState) -> windows::core::Result<i64> {
+    match state.kind {
+        FilterKind::WebmSplitter => Ok(*state.seek_position.lock().unwrap()),
+        FilterKind::VideoDecoder | FilterKind::OpusDecoder => {
+            let upstream = upstream_seeking(state)?;
+            unsafe { upstream.GetCurrentPosition() }
+        }
+        FilterKind::DisabledAudio => Err(Error::from_hresult(E_NOTIMPL)),
+    }
+}
+
+fn seeking_set_positions(
+    state: &Arc<FilterState>,
+    current: *mut i64,
+    current_flags: u32,
+    stop: *mut i64,
+    stop_flags: u32,
+) -> windows::core::Result<()> {
+    match state.kind {
+        FilterKind::VideoDecoder | FilterKind::OpusDecoder => {
+            let upstream = upstream_seeking(state)?;
+            return unsafe {
+                upstream.SetPositions(
+                    Some(current).filter(|p| !p.is_null()),
+                    current_flags,
+                    Some(stop).filter(|p| !p.is_null()),
+                    stop_flags,
+                )
+            };
+        }
+        FilterKind::DisabledAudio => return Err(Error::from_hresult(E_NOTIMPL)),
+        FilterKind::WebmSplitter => {}
+    }
+
+    let _seek_guard = state.seek_lock.lock().unwrap();
+    let cur_mode = current_flags & AM_SEEKING_PositioningBitsMask.0 as u32;
+    let stop_mode = stop_flags & AM_SEEKING_PositioningBitsMask.0 as u32;
+    let duration = seeking_get_duration(state).unwrap_or(0);
+
+    let new_current = match cur_mode {
+        0 => None,
+        1 => {
+            if current.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let pos = unsafe { *current };
+            if pos < 0 {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            Some(if duration > 0 { pos.min(duration) } else { pos })
+        }
+        2 => {
+            if current.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let delta = unsafe { *current };
+            let cur = *state.seek_position.lock().unwrap();
+            let pos = cur.saturating_add(delta).max(0);
+            Some(if duration > 0 { pos.min(duration) } else { pos })
+        }
+        _ => return Err(Error::from_hresult(E_INVALIDARG)),
+    };
+
+    let effective_current = new_current.unwrap_or_else(|| *state.seek_position.lock().unwrap());
+
+    let new_stop = match stop_mode {
+        0 => None,
+        1 => {
+            if stop.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let pos = unsafe { *stop };
+            if pos < 0 {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            Some(Some(pos))
+        }
+        2 => {
+            if stop.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let delta = unsafe { *stop };
+            let base = state.stop_position.lock().unwrap().unwrap_or(duration);
+            Some(Some(base.saturating_add(delta).max(0)))
+        }
+        3 => {
+            if stop.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let delta = unsafe { *stop };
+            Some(Some(effective_current.saturating_add(delta).max(0)))
+        }
+        _ => return Err(Error::from_hresult(E_INVALIDARG)),
+    };
+
+    if let Some(s) = new_stop {
+        *state.stop_position.lock().unwrap() = s;
+    }
+
+    let effective_stop = state.stop_position.lock().unwrap().unwrap_or(i64::MAX);
+
+    if let Some(position) = new_current {
+        *state.seek_position.lock().unwrap() = position;
+        let filter_state = *state.state.lock().unwrap();
+        let was_running = state.demux_started.load(Ordering::Acquire);
+        if was_running {
+            state.stop_requested.store(true, Ordering::Release);
+            for pin in &state.pins {
+                if pin.spec.direction == PINDIR_OUTPUT {
+                    if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                        unsafe {
+                            let _ = peer.BeginFlush();
+                        }
+                    }
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while state.demux_started.load(Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if state.demux_started.load(Ordering::Acquire) {
+                return Err(Error::from_hresult(E_FAIL));
+            }
+            for pin in &state.pins {
+                if pin.spec.direction == PINDIR_OUTPUT {
+                    if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                        unsafe {
+                            let _ = peer.EndFlush();
+                            let _ = peer.NewSegment(position, effective_stop, 1.0);
+                        }
+                    }
+                }
+            }
+            if filter_state != State_Stopped {
+                start_webm_demux(state.clone());
+            }
+        } else if filter_state != State_Stopped {
+            for pin in &state.pins {
+                if pin.spec.direction == PINDIR_OUTPUT {
+                    if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                        unsafe {
+                            let _ = peer.BeginFlush();
+                            let _ = peer.EndFlush();
+                            let _ = peer.NewSegment(position, effective_stop, 1.0);
+                        }
+                    }
+                }
+            }
+            start_webm_demux(state.clone());
+        }
+    }
+
+    if current_flags & AM_SEEKING_ReturnTime.0 as u32 != 0 && !current.is_null() {
+        unsafe {
+            *current = effective_current;
+        }
+    }
+    if stop_flags & AM_SEEKING_ReturnTime.0 as u32 != 0 && !stop.is_null() {
+        unsafe {
+            *stop = state.stop_position.lock().unwrap().unwrap_or(duration);
+        }
+    }
+    Ok(())
+}
+
+#[implement(IBaseFilter, IMediaFilter, IMediaSeeking)]
 struct FilterCom {
     state: Arc<FilterState>,
+}
+
+impl IMediaSeeking_Impl for FilterCom_Impl {
+    fn GetCapabilities(&self) -> windows::core::Result<u32> {
+        seeking_get_capabilities(&self.state)
+    }
+    fn CheckCapabilities(&self, capabilities: *mut u32) -> windows::core::Result<()> {
+        seeking_check_capabilities(&self.state, capabilities)
+    }
+    fn IsFormatSupported(&self, format: *const GUID) -> windows::core::Result<()> {
+        if !format.is_null() && unsafe { *format == TIME_FORMAT_MEDIA_TIME } {
+            Ok(())
+        } else {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+    }
+    fn QueryPreferredFormat(&self) -> windows::core::Result<GUID> {
+        Ok(TIME_FORMAT_MEDIA_TIME)
+    }
+    fn GetTimeFormat(&self) -> windows::core::Result<GUID> {
+        Ok(TIME_FORMAT_MEDIA_TIME)
+    }
+    fn IsUsingTimeFormat(&self, format: *const GUID) -> windows::core::Result<()> {
+        self.IsFormatSupported(format)
+    }
+    fn SetTimeFormat(&self, format: *const GUID) -> windows::core::Result<()> {
+        self.IsFormatSupported(format)
+    }
+    fn GetDuration(&self) -> windows::core::Result<i64> {
+        seeking_get_duration(&self.state)
+    }
+    fn GetStopPosition(&self) -> windows::core::Result<i64> {
+        seeking_get_stop_position(&self.state)
+    }
+    fn GetCurrentPosition(&self) -> windows::core::Result<i64> {
+        seeking_get_current_position(&self.state)
+    }
+    fn ConvertTimeFormat(
+        &self,
+        target: *mut i64,
+        target_format: *const GUID,
+        source: i64,
+        source_format: *const GUID,
+    ) -> windows::core::Result<()> {
+        if target.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        for format in [target_format, source_format] {
+            if !format.is_null() && unsafe { *format != TIME_FORMAT_MEDIA_TIME } {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
+        }
+        unsafe {
+            *target = source;
+        }
+        Ok(())
+    }
+    fn SetPositions(
+        &self,
+        current: *mut i64,
+        current_flags: u32,
+        stop: *mut i64,
+        stop_flags: u32,
+    ) -> windows::core::Result<()> {
+        seeking_set_positions(&self.state, current, current_flags, stop, stop_flags)
+    }
+    fn GetPositions(&self, current: *mut i64, stop: *mut i64) -> windows::core::Result<()> {
+        if !current.is_null() {
+            unsafe {
+                *current = seeking_get_current_position(&self.state)?;
+            }
+        }
+        if !stop.is_null() {
+            unsafe {
+                *stop = seeking_get_stop_position(&self.state).unwrap_or(0);
+            }
+        }
+        if current.is_null() && stop.is_null() {
+            Err(Error::from_hresult(E_POINTER))
+        } else {
+            Ok(())
+        }
+    }
+    fn GetAvailable(&self, earliest: *mut i64, latest: *mut i64) -> windows::core::Result<()> {
+        if earliest.is_null() || latest.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        unsafe {
+            *earliest = 0;
+            *latest = seeking_get_duration(&self.state)?;
+        }
+        Ok(())
+    }
+    fn SetRate(&self, rate: f64) -> windows::core::Result<()> {
+        if rate == 1.0 {
+            Ok(())
+        } else {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+    }
+    fn GetRate(&self) -> windows::core::Result<f64> {
+        Ok(1.0)
+    }
+    fn GetPreroll(&self) -> windows::core::Result<i64> {
+        Ok(0)
+    }
 }
 
 impl IPersist_Impl for FilterCom_Impl {
@@ -1054,7 +1554,7 @@ impl IEnumPins_Impl for PinEnumerator_Impl {
     }
 }
 
-#[implement(IPin, IMemInputPin)]
+#[implement(IPin, IMemInputPin, IMediaSeeking)]
 struct PinCom {
     owner: *mut c_void,
     state: Arc<PinState>,
@@ -1142,19 +1642,17 @@ impl IPin_Impl for PinCom_Impl {
                 unsafe {
                     reader.Length(&mut total, &mut available)?;
                 }
-                if total <= 0 || total > 512 * 1024 * 1024 {
+                if total <= 0 {
                     crate::videos_log!("[videos] invalid async source length: {total}");
                     return Err(Error::from_hresult(E_INVALIDARG));
                 }
-                let mut bytes = vec![0u8; total as usize];
-                for (index, chunk) in bytes.chunks_mut(1024 * 1024).enumerate() {
-                    unsafe {
-                        reader.SyncRead((index * 1024 * 1024) as i64, chunk)?;
-                    }
-                }
-                crate::videos_log!("[videos] read {total} bytes through IAsyncReader");
+                let source: SharedWebmSource = Arc::new(AsyncReaderSource {
+                    reader: Mutex::new(reader),
+                    len: total as u64,
+                });
+                crate::videos_log!("[videos] indexing {total} bytes directly through IAsyncReader");
                 let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::webm::WebmFile::parse(&bytes)
+                    crate::webm::WebmFile::parse(&*source)
                 }));
                 let file = match parsed {
                     Ok(Ok(file)) => file,
@@ -1197,7 +1695,13 @@ impl IPin_Impl for PinCom_Impl {
                         track.codec_id
                     );
                 }
-                *self.state.received.lock().unwrap() = bytes;
+                let owner = self
+                    .state
+                    .owner
+                    .upgrade()
+                    .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+                *owner.webm_source.lock().unwrap() = Some(source);
+                *owner.webm_index.lock().unwrap() = Some(Arc::new(file));
                 let _ = available;
             }
             #[cfg(not(feature = "webm"))]
@@ -1376,14 +1880,240 @@ impl IPin_Impl for PinCom_Impl {
         Ok(())
     }
     fn BeginFlush(&self) -> windows::core::Result<()> {
-        self.state.received.lock().unwrap().clear();
+        if let Some(owner) = self.state.owner.upgrade() {
+            if !(matches!(owner.kind, FilterKind::WebmSplitter) && self.state.spec.id == "Input") {
+                self.state.received.lock().unwrap().clear();
+            }
+            if self.state.spec.id == "Input" {
+                #[cfg(feature = "vp9")]
+                if matches!(owner.kind, FilterKind::VideoDecoder) {
+                    *owner.vp9.lock().unwrap() = None;
+                }
+                #[cfg(feature = "av1")]
+                if matches!(owner.kind, FilterKind::VideoDecoder) {
+                    *owner.av1.lock().unwrap() = None;
+                }
+                #[cfg(feature = "opus")]
+                if matches!(owner.kind, FilterKind::OpusDecoder) {
+                    *owner.opus.lock().unwrap() = None;
+                }
+                for pin in &owner.pins {
+                    if pin.spec.direction == PINDIR_OUTPUT {
+                        if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                            unsafe {
+                                let _ = peer.BeginFlush();
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.state.received.lock().unwrap().clear();
+        }
         Ok(())
     }
     fn EndFlush(&self) -> windows::core::Result<()> {
+        if self.state.spec.direction == PINDIR_INPUT {
+            if let Some(owner) = self.state.owner.upgrade() {
+                for pin in &owner.pins {
+                    if pin.spec.direction == PINDIR_OUTPUT {
+                        if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                            unsafe {
+                                let _ = peer.EndFlush();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
-    fn NewSegment(&self, _start: i64, _stop: i64, _rate: f64) -> windows::core::Result<()> {
+    fn NewSegment(&self, start: i64, stop: i64, rate: f64) -> windows::core::Result<()> {
+        if self.state.spec.direction == PINDIR_INPUT {
+            if let Some(owner) = self.state.owner.upgrade() {
+                *owner.seek_position.lock().unwrap() = start;
+                for pin in &owner.pins {
+                    if pin.spec.direction == PINDIR_OUTPUT {
+                        if let Some(peer) = pin.peer.lock().unwrap().clone() {
+                            unsafe {
+                                let _ = peer.NewSegment(start, stop, rate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+impl IMediaSeeking_Impl for PinCom_Impl {
+    fn GetCapabilities(&self) -> windows::core::Result<u32> {
+        if self.state.spec.direction != PINDIR_OUTPUT {
+            return Ok(0);
+        }
+        let owner = self
+            .state
+            .owner
+            .upgrade()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        seeking_get_capabilities(&owner)
+    }
+    fn CheckCapabilities(&self, capabilities: *mut u32) -> windows::core::Result<()> {
+        if self.state.spec.direction != PINDIR_OUTPUT {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        let owner = self
+            .state
+            .owner
+            .upgrade()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        seeking_check_capabilities(&owner, capabilities)
+    }
+    fn IsFormatSupported(&self, format: *const GUID) -> windows::core::Result<()> {
+        if !format.is_null() && unsafe { *format == TIME_FORMAT_MEDIA_TIME } {
+            Ok(())
+        } else {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+    }
+    fn QueryPreferredFormat(&self) -> windows::core::Result<GUID> {
+        Ok(TIME_FORMAT_MEDIA_TIME)
+    }
+    fn GetTimeFormat(&self) -> windows::core::Result<GUID> {
+        Ok(TIME_FORMAT_MEDIA_TIME)
+    }
+    fn IsUsingTimeFormat(&self, format: *const GUID) -> windows::core::Result<()> {
+        self.IsFormatSupported(format)
+    }
+    fn SetTimeFormat(&self, format: *const GUID) -> windows::core::Result<()> {
+        self.IsFormatSupported(format)
+    }
+    fn GetDuration(&self) -> windows::core::Result<i64> {
+        if self.state.spec.direction != PINDIR_OUTPUT {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        let owner = self
+            .state
+            .owner
+            .upgrade()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        seeking_get_duration(&owner)
+    }
+    fn GetStopPosition(&self) -> windows::core::Result<i64> {
+        if self.state.spec.direction != PINDIR_OUTPUT {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        let owner = self
+            .state
+            .owner
+            .upgrade()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        seeking_get_stop_position(&owner)
+    }
+    fn GetCurrentPosition(&self) -> windows::core::Result<i64> {
+        if self.state.spec.direction != PINDIR_OUTPUT {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        let owner = self
+            .state
+            .owner
+            .upgrade()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        seeking_get_current_position(&owner)
+    }
+    fn ConvertTimeFormat(
+        &self,
+        target: *mut i64,
+        target_format: *const GUID,
+        source: i64,
+        source_format: *const GUID,
+    ) -> windows::core::Result<()> {
+        if target.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        for format in [target_format, source_format] {
+            if !format.is_null() && unsafe { *format != TIME_FORMAT_MEDIA_TIME } {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
+        }
+        unsafe {
+            *target = source;
+        }
+        Ok(())
+    }
+    fn SetPositions(
+        &self,
+        current: *mut i64,
+        current_flags: u32,
+        stop: *mut i64,
+        stop_flags: u32,
+    ) -> windows::core::Result<()> {
+        if self.state.spec.direction != PINDIR_OUTPUT {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        let owner = self
+            .state
+            .owner
+            .upgrade()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        seeking_set_positions(&owner, current, current_flags, stop, stop_flags)
+    }
+    fn GetPositions(&self, current: *mut i64, stop: *mut i64) -> windows::core::Result<()> {
+        if self.state.spec.direction != PINDIR_OUTPUT {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        let owner = self
+            .state
+            .owner
+            .upgrade()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        if !current.is_null() {
+            unsafe {
+                *current = seeking_get_current_position(&owner)?;
+            }
+        }
+        if !stop.is_null() {
+            unsafe {
+                *stop = seeking_get_stop_position(&owner).unwrap_or(0);
+            }
+        }
+        if current.is_null() && stop.is_null() {
+            Err(Error::from_hresult(E_POINTER))
+        } else {
+            Ok(())
+        }
+    }
+    fn GetAvailable(&self, earliest: *mut i64, latest: *mut i64) -> windows::core::Result<()> {
+        if self.state.spec.direction != PINDIR_OUTPUT {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        if earliest.is_null() || latest.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        let owner = self
+            .state
+            .owner
+            .upgrade()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        unsafe {
+            *earliest = 0;
+            *latest = seeking_get_duration(&owner)?;
+        }
+        Ok(())
+    }
+    fn SetRate(&self, rate: f64) -> windows::core::Result<()> {
+        if rate == 1.0 {
+            Ok(())
+        } else {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+    }
+    fn GetRate(&self) -> windows::core::Result<f64> {
+        Ok(1.0)
+    }
+    fn GetPreroll(&self) -> windows::core::Result<i64> {
+        Ok(0)
     }
 }
 

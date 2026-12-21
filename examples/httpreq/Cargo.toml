@@ -13,6 +13,7 @@ bytes = "1"
 futures-util = "0.3"
 krkrz_plugin_base = { path = "../../", default-features = false, features = ["com", "serde"] }
 reqwest = { version = "0.13" , features = ["deflate", "brotli", "gzip", "zstd", "stream"] }
+rustls = { version = "*", default-features = false, features = ["prefer-post-quantum"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }

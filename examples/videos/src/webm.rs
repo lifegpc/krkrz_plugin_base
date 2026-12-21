@@ -16,6 +16,7 @@ const BLOCK: u64 = 0xA1;
 
 const READ_CACHE_SIZE: usize = 64 * 1024;
 const MAX_METADATA_ELEMENT_SIZE: u64 = 16 * 1024 * 1024;
+pub const MAX_PENDING_PACKETS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrackKind {
@@ -639,7 +640,9 @@ impl WebmFile {
                 cluster_idx: sp.cluster_idx,
                 cluster_pos: sp.block_offset,
                 skip_frames: sp.frame_index,
-                pending: VecDeque::new(),
+                max_pending_packets: MAX_PENDING_PACKETS,
+                pending: VecDeque::with_capacity(MAX_PENDING_PACKETS.min(16)),
+                partial_block: None,
             },
             None => WebmTrackReader {
                 reader: CachedReader::new(reader),
@@ -648,7 +651,9 @@ impl WebmFile {
                 cluster_idx: self.clusters.len(),
                 cluster_pos: 0,
                 skip_frames: 0,
+                max_pending_packets: MAX_PENDING_PACKETS,
                 pending: VecDeque::new(),
+                partial_block: None,
             },
         }
     }
@@ -739,7 +744,15 @@ struct HeaderEntry {
     keyframe: bool,
 }
 
-/// Streaming single-track packet reader that reads and decodes one block at a time.
+struct PartialBlock {
+    cluster_time: i64,
+    block_data: Vec<u8>,
+    keyframe: Option<bool>,
+    next_frame: usize,
+}
+
+/// Streaming single-track packet reader that reads and decodes one block at a time,
+/// capping buffered laced packets to `max_pending_packets`.
 pub struct WebmTrackReader<'a, R: RandomAccessReader + ?Sized> {
     reader: CachedReader<'a, R>,
     file: &'a WebmFile,
@@ -747,14 +760,34 @@ pub struct WebmTrackReader<'a, R: RandomAccessReader + ?Sized> {
     cluster_idx: usize,
     cluster_pos: u64,
     skip_frames: usize,
+    max_pending_packets: usize,
     pending: VecDeque<Packet>,
+    partial_block: Option<PartialBlock>,
 }
 
 impl<'a, R: RandomAccessReader + ?Sized> WebmTrackReader<'a, R> {
+    pub fn with_max_pending(mut self, max_pending: usize) -> Self {
+        self.max_pending_packets = max_pending.max(1);
+        self
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     pub fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
         loop {
             if let Some(packet) = self.pending.pop_front() {
                 return Ok(Some(packet));
+            }
+            if let Some(partial) = self.partial_block.take() {
+                self.push_block_packets(
+                    partial.cluster_time,
+                    partial.block_data,
+                    partial.keyframe,
+                    partial.next_frame,
+                )?;
+                continue;
             }
             let Some(&cluster) = self.file.clusters.get(self.cluster_idx) else {
                 return Ok(None);
@@ -786,7 +819,8 @@ impl<'a, R: RandomAccessReader + ?Sized> WebmTrackReader<'a, R> {
                         let block_data = self
                             .reader
                             .read_vec(body_start, body_end - body_start)?;
-                        self.push_block_packets(cluster.timecode_ticks, &block_data, None)?;
+                        let skip = std::mem::take(&mut self.skip_frames);
+                        self.push_block_packets(cluster.timecode_ticks, block_data, None, skip)?;
                     }
                 }
                 BLOCK_GROUP => {
@@ -798,10 +832,12 @@ impl<'a, R: RandomAccessReader + ?Sized> WebmTrackReader<'a, R> {
                                 .read_block_header(bs, be, Some(!has_reference))?;
                         if track == self.track_number {
                             let block_data = self.reader.read_vec(bs, be - bs)?;
+                            let skip = std::mem::take(&mut self.skip_frames);
                             self.push_block_packets(
                                 cluster.timecode_ticks,
-                                &block_data,
+                                block_data,
                                 Some(!has_reference),
+                                skip,
                             )?;
                         }
                     }
@@ -814,12 +850,25 @@ impl<'a, R: RandomAccessReader + ?Sized> WebmTrackReader<'a, R> {
     fn push_block_packets(
         &mut self,
         cluster_time: i64,
-        block_data: &[u8],
+        block_data: Vec<u8>,
         keyframe: Option<bool>,
+        start_frame: usize,
     ) -> Result<(), Error> {
-        let frames = parse_block(block_data, keyframe)?;
-        let skip = std::mem::take(&mut self.skip_frames);
-        for (track, relative, key, invisible, data) in frames.into_iter().skip(skip) {
+        let frames = parse_block(&block_data, keyframe)?;
+        let total_frames = frames.len();
+        let mut pushed = 0usize;
+        for (idx, (track, relative, key, invisible, data)) in
+            frames.into_iter().enumerate().skip(start_frame)
+        {
+            if self.pending.len() >= self.max_pending_packets {
+                self.partial_block = Some(PartialBlock {
+                    cluster_time,
+                    block_data,
+                    keyframe,
+                    next_frame: idx,
+                });
+                break;
+            }
             let ticks = cluster_time
                 .checked_add(relative as i64)
                 .ok_or(Error::InvalidBlock)?;
@@ -833,7 +882,12 @@ impl<'a, R: RandomAccessReader + ?Sized> WebmTrackReader<'a, R> {
                 invisible,
                 data,
             });
+            pushed += 1;
         }
+        if pushed > 0 && self.pending.capacity() > self.max_pending_packets.saturating_mul(2) {
+            self.pending.shrink_to(self.max_pending_packets);
+        }
+        let _ = total_frames;
         Ok(())
     }
 }
@@ -1190,5 +1244,40 @@ mod tests {
         let bytes = build_test_webm(false);
         let file = WebmFile::parse(&bytes).unwrap();
         assert_eq!(file.duration_ns, 2_033_333_333);
+    }
+
+    #[test]
+    fn caps_pending_packets_for_laced_block() {
+        // Build a fixed-size laced SimpleBlock with 10 frames of 2 bytes each.
+        let ebml = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[0x42, 0x86, 0x81, 0x01]);
+        let mut audio_entry = Vec::new();
+        audio_entry.extend_from_slice(&elem(&[0xD7], &[1]));
+        audio_entry.extend_from_slice(&elem(&[0x83], &[2]));
+        audio_entry.extend_from_slice(&elem(&[0x86], b"A_OPUS"));
+        let tracks = elem(&[0x16, 0x54, 0xAE, 0x6B], &elem(&[0xAE], &audio_entry));
+
+        let mut laced_body = vec![0x81, 0x00, 0x00, 0x80 | 0x04, 9]; // track 1, rel 0, fixed lacing (2<<1), 10 frames
+        for i in 0..10u8 {
+            laced_body.push(b'a' + i);
+            laced_body.push(b'0' + i);
+        }
+        let c0 = elem(
+            &[0x1F, 0x43, 0xB6, 0x75],
+            &[elem(&[0xE7], &[0]), elem(&[0xA3], &laced_body)].concat(),
+        );
+        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &[tracks, c0].concat());
+        let bytes = [ebml, segment].concat();
+
+        let file = WebmFile::parse(&bytes).unwrap();
+        let seek = file.find_audio_seek_point(&bytes, 1, 0).unwrap();
+        let mut reader = file.track_reader(&bytes, 1, seek).with_max_pending(3);
+        let mut out = Vec::new();
+        while let Some(pkt) = reader.next_packet().unwrap() {
+            assert!(reader.pending_len() <= 3);
+            out.push(pkt.data);
+        }
+        assert_eq!(out.len(), 10);
+        assert_eq!(out[0], b"a0");
+        assert_eq!(out[9], b"j9");
     }
 }

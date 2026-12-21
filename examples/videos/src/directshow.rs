@@ -375,9 +375,9 @@ fn connect_allocator(output: &PinState, receive: &IPin) -> windows::core::Result
                 .and_then(|bytes| i32::try_from(bytes).ok())
                 .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?,
         ),
-        FormatKind::CompressedVideo { .. } => (4, 16 * 1024 * 1024),
+        FormatKind::CompressedVideo { .. } => (4, 4 * 1024 * 1024),
         FormatKind::Pcm16Stereo48k => (4, 192_000),
-        FormatKind::None => (4, 16 * 1024 * 1024),
+        FormatKind::None => (4, 256 * 1024),
     };
     let request = ALLOCATOR_PROPERTIES {
         cBuffers: buffer_count,

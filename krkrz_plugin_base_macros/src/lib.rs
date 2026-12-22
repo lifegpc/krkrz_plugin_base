@@ -1166,7 +1166,10 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
         }
     };
     let classid_name = Ident::new(
-        &format!("CID_{}", ccase!(constant, &class_name.value())),
+        &format!(
+            "CID_{}",
+            ccase!(constant, &class_name.value()).replace('.', "_")
+        ),
         class_name.span(),
     );
     let classname_prefix = LitStr::new(

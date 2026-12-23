@@ -371,6 +371,63 @@ fn build_date_field_set(options: &ToLocaleStringOptions) -> Result<DateFieldSet,
 }
 
 #[cfg(feature = "locales")]
+fn build_year_month_field_set(options: &ToLocaleStringOptions) -> Result<DateFieldSet, Error> {
+    let mut builder = FieldSetBuilder::default();
+
+    if options.has_style() {
+        builder.date_fields = Some(DateFields::YM);
+        builder.length = Some(match options.date_style {
+            Some(DateTimeStyle::Full | DateTimeStyle::Long) => Length::Long,
+            Some(DateTimeStyle::Medium) => Length::Medium,
+            Some(DateTimeStyle::Short) | None => Length::Short,
+        });
+        return builder
+            .build_date()
+            .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)));
+    }
+
+    let has_y = options.year.is_some();
+    let has_m = options.month.is_some();
+
+    if !has_y && !has_m && options.era.is_none() {
+        builder.date_fields = Some(DateFields::YM);
+        builder.length = Some(Length::Short);
+        return builder
+            .build_date()
+            .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)));
+    }
+
+    builder.date_fields = match (has_y, has_m) {
+        (true, true) => Some(DateFields::YM),
+        (true, false) => Some(DateFields::Y),
+        (false, true) => Some(DateFields::M),
+        (false, false) => None,
+    };
+
+    if has_y || options.era.is_some() {
+        builder.year_style = Some(match (options.year, options.era) {
+            (_, Some(_)) => YearStyle::WithEra,
+            (Some(Numeric2Digit::TwoDigit), None) => YearStyle::Auto,
+            (Some(Numeric2Digit::Numeric), None) | (None, None) => YearStyle::Full,
+        });
+    }
+
+    if builder.date_fields.is_some() {
+        builder.length = Some(if matches!(options.month, Some(MonthFormat::Long)) {
+            Length::Long
+        } else if matches!(options.month, Some(MonthFormat::Short)) {
+            Length::Medium
+        } else {
+            Length::Short
+        });
+    }
+
+    builder
+        .build_date()
+        .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)))
+}
+
+#[cfg(feature = "locales")]
 fn build_time_field_set(options: &ToLocaleStringOptions) -> Result<TimeFieldSet, Error> {
     let mut builder = FieldSetBuilder::default();
 
@@ -849,6 +906,36 @@ pub fn format_plain_time(
 }
 
 #[cfg(feature = "locales")]
+pub fn format_plain_year_month(
+    plain_year_month: &temporal_rs::PlainYearMonth,
+    locales: Option<Locales>,
+    options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    let options = options.unwrap_or_default();
+    options.validate()?;
+
+    let mut locale = resolve_locale(locales, &options)?;
+    let cal_id = plain_year_month.calendar_id();
+    if cal_id != "iso8601" && options.calendar.is_none() {
+        if let Ok(val) = Value::try_from_str(cal_id) {
+            locale.extensions.unicode.keywords.set(key!("ca"), val);
+        }
+    }
+
+    let field_set = build_year_month_field_set(&options)?;
+    let epoch_ns = plain_year_month.epoch_ns_for_utc().0;
+    let zdt = temporal_rs::Instant::try_new(epoch_ns)?
+        .to_zoned_date_time_iso(temporal_rs::TimeZone::try_from_str("UTC")?)?;
+    let date = Date::try_new_iso(zdt.year(), zdt.month(), zdt.day())
+        .map_err(|e| Error::Error(format!("Failed to convert date: {}", e)))?;
+
+    let dtf = DateTimeFormatter::try_new(locale.into(), field_set)
+        .map_err(|e| Error::Error(format!("Failed to create DateTimeFormatter: {}", e)))?;
+
+    Ok(dtf.format(&date).to_string())
+}
+
+#[cfg(feature = "locales")]
 pub fn format_plain_date_time(
     plain_date_time: &temporal_rs::PlainDateTime,
     locales: Option<Locales>,
@@ -1203,6 +1290,15 @@ pub fn format_plain_month_day(
 #[cfg(not(feature = "locales"))]
 pub fn format_plain_time(
     _plain_time: &temporal_rs::PlainTime,
+    _locales: Option<Locales>,
+    _options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    Err("locales feature is not enabled".into())
+}
+
+#[cfg(not(feature = "locales"))]
+pub fn format_plain_year_month(
+    _plain_year_month: &temporal_rs::PlainYearMonth,
     _locales: Option<Locales>,
     _options: Option<ToLocaleStringOptions>,
 ) -> Result<String, Error> {

@@ -174,6 +174,10 @@ impl Unit {
     }
 }
 
+fn try_from_int<T: TryFrom<i64>>(value: i64) -> Result<T, Error> {
+    T::try_from(value).map_err(|_| Error::from(TemporalError::range()))
+}
+
 #[Tjs2Class]
 #[tjs(new = "Temporal.Instant", class_name = "Temporal.Instant")]
 impl Instant {
@@ -344,7 +348,7 @@ impl Instant {
         opt.smallest_unit = Some(smallest_unit.to_unit());
         opt.rounding_mode = Some(rounding_mode.to_rounding_mode());
         opt.increment = Some(temporal_rs::options::RoundingIncrement::try_new(
-            inc as u32,
+            try_from_int(inc)?,
         )?);
         let re = Self(self.0.round(opt)?);
         let n = Instant::create(re);
@@ -518,7 +522,7 @@ impl Instant {
         opt.smallest_unit = Some(smallest_unit.to_unit());
         opt.rounding_mode = Some(rounding_mode.to_rounding_mode());
         opt.increment = Some(temporal_rs::options::RoundingIncrement::try_new(
-            inc as u32,
+            try_from_int(inc)?,
         )?);
         Ok(opt)
     }
@@ -1096,9 +1100,9 @@ fn parse_plain_date_diff_opt(
 #[tjs(new = "Temporal.PlainDate", class_name = "Temporal.PlainDate")]
 impl PlainDate {
     fn new(year: i64, month: i64, day: i64, calendar: Option<String>) -> Result<Self, Error> {
-        let year = year as i32;
-        let month = month as u8;
-        let day = day as u8;
+        let year = try_from_int(year)?;
+        let month = try_from_int(month)?;
+        let day = try_from_int(day)?;
         if let Some(c) = calendar {
             let c = temporal_rs::Calendar::try_from_utf8(c.as_bytes())?;
             Ok(Self(temporal_rs::PlainDate::new(year, month, day, c)?))
@@ -1598,15 +1602,15 @@ impl PlainDateTime {
         nanosecond: Option<i64>,
         calendar: Option<String>,
     ) -> Result<Self, Error> {
-        let year = year as i32;
-        let month = month as u8;
-        let day = day as u8;
-        let hour = hour.map(|s| s as u8).unwrap_or_default();
-        let minute = minute.map(|s| s as u8).unwrap_or_default();
-        let second = second.map(|s| s as u8).unwrap_or_default();
-        let millisecond = millisecond.map(|s| s as u16).unwrap_or_default();
-        let microsecond = microsecond.map(|s| s as u16).unwrap_or_default();
-        let nanosecond = nanosecond.map(|s| s as u16).unwrap_or_default();
+        let year = try_from_int(year)?;
+        let month = try_from_int(month)?;
+        let day = try_from_int(day)?;
+        let hour = try_from_int(hour.unwrap_or(0))?;
+        let minute = try_from_int(minute.unwrap_or(0))?;
+        let second = try_from_int(second.unwrap_or(0))?;
+        let millisecond = try_from_int(millisecond.unwrap_or(0))?;
+        let microsecond = try_from_int(microsecond.unwrap_or(0))?;
+        let nanosecond = try_from_int(nanosecond.unwrap_or(0))?;
         if let Some(c) = calendar {
             let c = temporal_rs::Calendar::try_from_utf8(c.as_bytes())?;
             Ok(Self(temporal_rs::PlainDateTime::new(

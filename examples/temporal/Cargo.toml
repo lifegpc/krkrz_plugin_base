@@ -2,6 +2,7 @@
 name = "temporal"
 version = "0.1.0"
 edition = "2024"
+description = "TC39 Temporal for krkrz."
 
 [lib]
 crate-type = ["cdylib"]
@@ -22,3 +23,12 @@ writeable = { version = "0.6", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Globalization"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[package.metadata.winresource]
+OriginalFilename = "temporal.dll"
+LegalCopyright = "Copyright ©lifegpc 2026"
+CompanyName = "lifegpc"
+FileDescription = "TC39 Temporal for krkrz. Source code: https://github.com/lifegpc/krkrz_plugin_base/tree/master/examples/temporal"

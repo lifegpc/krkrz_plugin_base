@@ -215,68 +215,13 @@ impl Instant {
                 Ok(Self(temporal_rs::Instant::from_str(&s)?))
             }
             tTJSVariantType_tvtObject => {
-                let obj = info.as_object_no_add_ref();
-                if obj.is_null() {
-                    throw_null_access();
+                if Self::is_instance_of2(info) {
+                    Ok(Self(Self::get_ref2(info).0.clone()))
+                } else {
+                    Err(TypeError("Instant").into())
                 }
-                if unsafe {
-                    (*obj).is_instance_of(
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        tjs_w!("Date"),
-                        obj,
-                    )
-                } == TJS_S_TRUE
-                {
-                    // is Date
-                    let mut var = tTJSVariant::new();
-                    let hr = unsafe {
-                        (*obj).func_call(
-                            0,
-                            tjs_w!("getTime"),
-                            std::ptr::null_mut(),
-                            &mut var,
-                            0,
-                            std::ptr::null_mut(),
-                            obj,
-                        )
-                    };
-                    if TJS_FAILED(hr) {
-                        return Err("failed to get time from Date.".into());
-                    }
-                    let time = i64::to_param(&mut var)?;
-                    return Ok(Self(temporal_rs::Instant::from_epoch_milliseconds(time)?));
-                }
-                let hr = unsafe {
-                    (*obj).is_instance_of(
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        tjs_w!("Instant"),
-                        obj,
-                    )
-                };
-                if hr != TJS_S_TRUE {
-                    return Err(TypeError("Instant or Date").into());
-                }
-                let mut nano = tTJSVariant::new();
-                let hr = unsafe {
-                    (*obj).prop_get(
-                        0,
-                        tjs_w!("epochNanoseconds"),
-                        std::ptr::null_mut(),
-                        &mut nano,
-                        obj,
-                    )
-                };
-                if TJS_FAILED(hr) {
-                    return Err("failed to get nanoseconds from Instant.".into());
-                }
-                let nanoseconds = i128::to_param(&mut nano)?;
-                Ok(Self(temporal_rs::Instant::try_new(nanoseconds)?))
             }
-            _ => Err(TypeError("string or Instant or Date").into()),
+            _ => Err(TypeError("string or Instant").into()),
         }
     }
 

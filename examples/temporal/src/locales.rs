@@ -12,6 +12,11 @@ mod icu_impl {
     pub use icu::time::zone::{IanaParser, UtcOffset};
     pub use icu::time::{Time, ZonedDateTime as IcuZonedDateTime};
 }
+#[cfg(feature = "winlocales")]
+pub use crate::winlocales::{
+    format_duration, format_instant, format_plain_date, format_plain_date_time,
+    format_plain_month_day, format_plain_time, format_plain_year_month, format_zoned_date_time,
+};
 #[cfg(feature = "locales")]
 use icu_impl::*;
 use serde::Deserialize;
@@ -188,11 +193,11 @@ pub struct DurationFormatOptions {
 
 #[cfg_attr(not(feature = "locales"), allow(dead_code))]
 impl ToLocaleStringOptions {
-    fn has_style(&self) -> bool {
+    pub(crate) fn has_style(&self) -> bool {
         self.date_style.is_some() || self.time_style.is_some()
     }
 
-    fn has_components(&self) -> bool {
+    pub(crate) fn has_components(&self) -> bool {
         self.weekday.is_some()
             || self.era.is_some()
             || self.year.is_some()
@@ -206,7 +211,7 @@ impl ToLocaleStringOptions {
             || self.time_zone_name.is_some()
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if let Some(d) = self.fractional_second_digits {
             if !(1..=3).contains(&d) {
                 return Err("fractionalSecondDigits must be between 1 and 3".into());
@@ -1286,7 +1291,7 @@ pub fn format_duration(
     Ok(writeable::Writeable::write_to_string(&formatter.format(&duration)).into_owned())
 }
 
-#[cfg(not(feature = "locales"))]
+#[cfg(not(any(feature = "locales", feature = "winlocales")))]
 pub fn format_instant(
     _instant: &temporal_rs::Instant,
     _locales: Option<Locales>,
@@ -1295,7 +1300,7 @@ pub fn format_instant(
     Err("locales feature is not enabled".into())
 }
 
-#[cfg(not(feature = "locales"))]
+#[cfg(not(any(feature = "locales", feature = "winlocales")))]
 pub fn format_plain_date(
     _plain_date: &temporal_rs::PlainDate,
     _locales: Option<Locales>,
@@ -1304,7 +1309,7 @@ pub fn format_plain_date(
     Err("locales feature is not enabled".into())
 }
 
-#[cfg(not(feature = "locales"))]
+#[cfg(not(any(feature = "locales", feature = "winlocales")))]
 pub fn format_plain_date_time(
     _plain_date_time: &temporal_rs::PlainDateTime,
     _locales: Option<Locales>,
@@ -1313,7 +1318,7 @@ pub fn format_plain_date_time(
     Err("locales feature is not enabled".into())
 }
 
-#[cfg(not(feature = "locales"))]
+#[cfg(not(any(feature = "locales", feature = "winlocales")))]
 pub fn format_plain_month_day(
     _plain_month_day: &temporal_rs::PlainMonthDay,
     _locales: Option<Locales>,
@@ -1322,7 +1327,7 @@ pub fn format_plain_month_day(
     Err("locales feature is not enabled".into())
 }
 
-#[cfg(not(feature = "locales"))]
+#[cfg(not(any(feature = "locales", feature = "winlocales")))]
 pub fn format_plain_time(
     _plain_time: &temporal_rs::PlainTime,
     _locales: Option<Locales>,
@@ -1331,7 +1336,7 @@ pub fn format_plain_time(
     Err("locales feature is not enabled".into())
 }
 
-#[cfg(not(feature = "locales"))]
+#[cfg(not(any(feature = "locales", feature = "winlocales")))]
 pub fn format_plain_year_month(
     _plain_year_month: &temporal_rs::PlainYearMonth,
     _locales: Option<Locales>,
@@ -1340,7 +1345,7 @@ pub fn format_plain_year_month(
     Err("locales feature is not enabled".into())
 }
 
-#[cfg(not(feature = "locales"))]
+#[cfg(not(any(feature = "locales", feature = "winlocales")))]
 pub fn format_zoned_date_time(
     _zdt: &temporal_rs::ZonedDateTime,
     _locales: Option<Locales>,
@@ -1349,7 +1354,7 @@ pub fn format_zoned_date_time(
     Err("locales feature is not enabled".into())
 }
 
-#[cfg(not(feature = "locales"))]
+#[cfg(not(any(feature = "locales", feature = "winlocales")))]
 pub fn format_duration(
     _duration: &temporal_rs::Duration,
     _locales: Option<Locales>,

@@ -8,7 +8,14 @@ use temporal_rs::TemporalError;
 static mut GLOBAL_REF_COUNT_AT_INIT: tjs_int = 0;
 generate_origin_static_block!(temporal);
 
+#[cfg(all(feature = "locales", feature = "winlocales"))]
+compile_error!("features \"locales\" and \"winlocales\" are mutually exclusive");
+#[cfg(all(feature = "winlocales", not(windows)))]
+compile_error!("feature \"winlocales\" requires a Windows target");
+
 mod locales;
+#[cfg(feature = "winlocales")]
+mod winlocales;
 
 struct Instant(temporal_rs::Instant);
 
@@ -528,6 +535,7 @@ impl Instant {
     }
 }
 
+#[cfg(feature = "drop")]
 impl Drop for Instant {
     fn drop(&mut self) {
         log!("Instant: dropped {:?}", self.0)
@@ -895,6 +903,7 @@ impl Duration {
     }
 }
 
+#[cfg(feature = "drop")]
 impl Drop for Duration {
     fn drop(&mut self) {
         log!("Duration: dropped {:?}", self.0)
@@ -1455,6 +1464,7 @@ impl PlainDate {
     }
 }
 
+#[cfg(feature = "drop")]
 impl Drop for PlainDate {
     fn drop(&mut self) {
         log!("PlainDate: dropped {:?}", self.0)
@@ -1727,6 +1737,7 @@ impl PlainTime {
     }
 }
 
+#[cfg(feature = "drop")]
 impl Drop for PlainTime {
     fn drop(&mut self) {
         log!("PlainTime: dropped {:?}", self.0)
@@ -2046,6 +2057,7 @@ impl PlainYearMonth {
     }
 }
 
+#[cfg(feature = "drop")]
 impl Drop for PlainYearMonth {
     fn drop(&mut self) {
         log!("PlainYearMonth: dropped {:?}", self.0)
@@ -2225,6 +2237,7 @@ impl PlainMonthDay {
     }
 }
 
+#[cfg(feature = "drop")]
 impl Drop for PlainMonthDay {
     fn drop(&mut self) {
         log!("PlainMonthDay: dropped {:?}", self.0)
@@ -2742,6 +2755,7 @@ impl PlainDateTime {
     }
 }
 
+#[cfg(feature = "drop")]
 impl Drop for PlainDateTime {
     fn drop(&mut self) {
         log!("PlainDateTime: dropped {:?}", self.0)
@@ -3376,6 +3390,7 @@ impl ZonedDateTime {
     }
 }
 
+#[cfg(feature = "drop")]
 impl Drop for ZonedDateTime {
     fn drop(&mut self) {
         log!("ZonedDateTime: dropped {:?}", self.0)

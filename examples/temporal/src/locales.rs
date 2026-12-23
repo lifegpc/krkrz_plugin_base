@@ -371,6 +371,55 @@ fn build_date_field_set(options: &ToLocaleStringOptions) -> Result<DateFieldSet,
 }
 
 #[cfg(feature = "locales")]
+fn build_month_day_field_set(options: &ToLocaleStringOptions) -> Result<DateFieldSet, Error> {
+    let mut builder = FieldSetBuilder::default();
+
+    if options.has_style() {
+        builder.date_fields = Some(DateFields::MD);
+        builder.length = Some(match options.date_style {
+            Some(DateTimeStyle::Full | DateTimeStyle::Long) => Length::Long,
+            Some(DateTimeStyle::Medium) => Length::Medium,
+            Some(DateTimeStyle::Short) | None => Length::Short,
+        });
+        return builder
+            .build_date()
+            .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)));
+    }
+
+    let has_m = options.month.is_some();
+    let has_d = options.day.is_some();
+
+    if !has_m && !has_d {
+        builder.date_fields = Some(DateFields::MD);
+        builder.length = Some(Length::Short);
+        return builder
+            .build_date()
+            .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)));
+    }
+
+    builder.date_fields = match (has_m, has_d) {
+        (true, true) => Some(DateFields::MD),
+        (true, false) => Some(DateFields::M),
+        (false, true) => Some(DateFields::D),
+        (false, false) => None,
+    };
+
+    if builder.date_fields.is_some() {
+        builder.length = Some(if matches!(options.month, Some(MonthFormat::Long)) {
+            Length::Long
+        } else if matches!(options.month, Some(MonthFormat::Short)) {
+            Length::Medium
+        } else {
+            Length::Short
+        });
+    }
+
+    builder
+        .build_date()
+        .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)))
+}
+
+#[cfg(feature = "locales")]
 fn build_date_and_time_field_set(
     options: &ToLocaleStringOptions,
 ) -> Result<DateAndTimeFieldSet, Error> {
@@ -746,6 +795,37 @@ pub fn format_plain_date_time(
 }
 
 #[cfg(feature = "locales")]
+pub fn format_plain_month_day(
+    plain_month_day: &temporal_rs::PlainMonthDay,
+    locales: Option<Locales>,
+    options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    let options = options.unwrap_or_default();
+    options.validate()?;
+
+    let mut locale = resolve_locale(locales, &options)?;
+    let cal_id = plain_month_day.calendar_id();
+    if cal_id != "iso8601" && options.calendar.is_none() {
+        if let Ok(val) = Value::try_from_str(cal_id) {
+            locale.extensions.unicode.keywords.set(key!("ca"), val);
+        }
+    }
+
+    let field_set = build_month_day_field_set(&options)?;
+    let date = Date::try_new_iso(
+        plain_month_day.iso.year,
+        plain_month_day.iso.month,
+        plain_month_day.iso.day,
+    )
+    .map_err(|e| Error::Error(format!("Failed to convert date: {}", e)))?;
+
+    let dtf = DateTimeFormatter::try_new(locale.into(), field_set)
+        .map_err(|e| Error::Error(format!("Failed to create DateTimeFormatter: {}", e)))?;
+
+    Ok(dtf.format(&date).to_string())
+}
+
+#[cfg(feature = "locales")]
 fn duration_display(
     value: DurationFieldDisplay,
 ) -> icu::experimental::duration::options::FieldDisplay {
@@ -1016,6 +1096,15 @@ pub fn format_plain_date(
 #[cfg(not(feature = "locales"))]
 pub fn format_plain_date_time(
     _plain_date_time: &temporal_rs::PlainDateTime,
+    _locales: Option<Locales>,
+    _options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    Err("locales feature is not enabled".into())
+}
+
+#[cfg(not(feature = "locales"))]
+pub fn format_plain_month_day(
+    _plain_month_day: &temporal_rs::PlainMonthDay,
     _locales: Option<Locales>,
     _options: Option<ToLocaleStringOptions>,
 ) -> Result<String, Error> {

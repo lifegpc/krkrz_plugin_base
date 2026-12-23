@@ -976,6 +976,122 @@ struct PlainDateFromInfo {
     year: Option<i32>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlainDateWithInfo {
+    day: Option<u8>,
+    era: Option<String>,
+    era_year: Option<i32>,
+    month: Option<u8>,
+    month_code: Option<String>,
+    year: Option<i32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+enum CalendarName {
+    #[default]
+    Auto,
+    Always,
+    Never,
+    Critical,
+}
+
+impl From<CalendarName> for temporal_rs::options::DisplayCalendar {
+    fn from(value: CalendarName) -> Self {
+        match value {
+            CalendarName::Auto => Self::Auto,
+            CalendarName::Always => Self::Always,
+            CalendarName::Never => Self::Never,
+            CalendarName::Critical => Self::Critical,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlainDateToStringOptions {
+    calendar_name: Option<CalendarName>,
+}
+
+fn plain_date_variant(value: temporal_rs::PlainDate) -> tTJSVariant {
+    let object = PlainDate::create(PlainDate(value));
+    let result = tTJSVariant::from(object);
+    unsafe { (*object).release() };
+    result
+}
+
+fn parse_calendar_fields(
+    day: Option<u8>,
+    era: Option<String>,
+    era_year: Option<i32>,
+    month: Option<u8>,
+    month_code: Option<String>,
+    year: Option<i32>,
+) -> Result<temporal_rs::fields::CalendarFields, Error> {
+    let month_code = match month_code {
+        Some(m) => Some(temporal_rs::MonthCode::try_from_utf8(m.as_bytes())?),
+        None => None,
+    };
+    let era = match era {
+        Some(m) => Some(
+            temporal_rs::TinyAsciiStr::try_from_str(&m).map_err(|e| Error::from(format!("{e}")))?,
+        ),
+        None => None,
+    };
+    Ok(temporal_rs::fields::CalendarFields {
+        year,
+        month,
+        month_code,
+        day,
+        era,
+        era_year,
+    })
+}
+
+fn parse_time_zone(value: &mut tTJSVariant) -> Result<temporal_rs::TimeZone, Error> {
+    if value.is_string() {
+        Ok(temporal_rs::TimeZone::try_from_str(&String::to_param(
+            value,
+        )?)?)
+    } else if ZonedDateTime::is_instance_of2(value) {
+        Ok(ZonedDateTime::get_ref2(value).0.time_zone().clone())
+    } else {
+        Err(TypeError("string or ZonedDateTime").into())
+    }
+}
+
+fn parse_plain_date_diff_opt(
+    options: Option<&mut tTJSVariant>,
+) -> Result<temporal_rs::options::DifferenceSettings, Error> {
+    let mut opt = temporal_rs::options::DifferenceSettings::default();
+    if let Some(options) = options {
+        if !options.is_void() {
+            let a = options.as_object_no_add_ref();
+            if a.is_null() {
+                return Err("options is not a object.".into());
+            }
+            let c = unsafe { &mut (*a) };
+            c.with_get_serde("largestUnit", |s: Unit| {
+                opt.largest_unit = Some(s.to_unit());
+            })?;
+            let mut t = c.get("roundingIncrement")?;
+            if let Some(t) = t.as_mut().filter(|v| !v.is_void()) {
+                let inc = u32::try_from(parse_duration_integer(t)?)
+                    .map_err(|_| Error::from(TemporalError::range()))?;
+                opt.increment = Some(temporal_rs::options::RoundingIncrement::try_new(inc)?);
+            }
+            c.with_get_serde("roundingMode", |s: RoundingMode| {
+                opt.rounding_mode = Some(s.to_rounding_mode());
+            })?;
+            c.with_get_serde("smallestUnit", |s: Unit| {
+                opt.smallest_unit = Some(s.to_unit());
+            })?;
+        }
+    }
+    Ok(opt)
+}
+
 #[Tjs2Class]
 #[tjs(new = "Temporal.PlainDate", class_name = "Temporal.PlainDate")]
 impl PlainDate {
@@ -1013,27 +1129,14 @@ impl PlainDate {
                     return Ok(Self(ZonedDateTime::get_ref2(info).0.to_plain_date()));
                 }
                 let info = de::from::<PlainDateFromInfo>(info)?;
-                let month_code = match info.month_code {
-                    Some(m) => Some(temporal_rs::MonthCode::try_from_utf8(m.as_bytes())?),
-                    None => None,
-                };
-                let era = match info.era {
-                    Some(m) => Some(match temporal_rs::TinyAsciiStr::try_from_str(&m) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            return Err(format!("{}", e).into());
-                        }
-                    }),
-                    None => None,
-                };
-                let fields = temporal_rs::fields::CalendarFields {
-                    year: info.year,
-                    month: info.month,
-                    month_code,
-                    day: info.day,
-                    era,
-                    era_year: info.era_year,
-                };
+                let fields = parse_calendar_fields(
+                    info.day,
+                    info.era,
+                    info.era_year,
+                    info.month,
+                    info.month_code,
+                    info.year,
+                )?;
                 let calendar = if let Some(i) = info.calendar {
                     temporal_rs::Calendar::try_from_utf8(i.as_bytes())?
                 } else {
@@ -1055,11 +1158,426 @@ impl PlainDate {
             ),
         }
     }
+
+    #[tjs(case = camel)]
+    fn get_calendar_id(&self) -> String {
+        self.0.calendar().identifier().to_owned()
+    }
+
+    fn get_era(&self) -> Option<String> {
+        self.0.era().map(|e| e.to_string())
+    }
+
+    #[tjs(case = camel)]
+    fn get_era_year(&self) -> Option<i32> {
+        self.0.era_year()
+    }
+
+    fn get_year(&self) -> i32 {
+        self.0.year()
+    }
+
+    fn get_month(&self) -> i32 {
+        i32::from(self.0.month())
+    }
+
+    #[tjs(case = camel)]
+    fn get_month_code(&self) -> String {
+        self.0.month_code().as_str().to_owned()
+    }
+
+    fn get_day(&self) -> i32 {
+        i32::from(self.0.day())
+    }
+
+    #[tjs(case = camel)]
+    fn get_day_of_week(&self) -> i32 {
+        i32::from(self.0.day_of_week())
+    }
+
+    #[tjs(case = camel)]
+    fn get_day_of_year(&self) -> i32 {
+        i32::from(self.0.day_of_year())
+    }
+
+    #[tjs(case = camel)]
+    fn get_week_of_year(&self) -> Option<i32> {
+        self.0.week_of_year().map(i32::from)
+    }
+
+    #[tjs(case = camel)]
+    fn get_year_of_week(&self) -> Option<i32> {
+        self.0.year_of_week()
+    }
+
+    #[tjs(case = camel)]
+    fn get_days_in_week(&self) -> i32 {
+        i32::from(self.0.days_in_week())
+    }
+
+    #[tjs(case = camel)]
+    fn get_days_in_month(&self) -> i32 {
+        i32::from(self.0.days_in_month())
+    }
+
+    #[tjs(case = camel)]
+    fn get_days_in_year(&self) -> i32 {
+        i32::from(self.0.days_in_year())
+    }
+
+    #[tjs(case = camel)]
+    fn get_months_in_year(&self) -> i32 {
+        i32::from(self.0.months_in_year())
+    }
+
+    #[tjs(case = camel)]
+    fn get_in_leap_year(&self) -> bool {
+        self.0.in_leap_year()
+    }
+
+    fn add(
+        &self,
+        duration: &mut tTJSVariant,
+        #[tjs(serde)] options: Option<PlainDateFromOptions>,
+    ) -> Result<tTJSVariant, Error> {
+        let overflow = options.and_then(|o| o.overflow).map(Into::into);
+        let v = if Duration::is_instance_of2(duration) {
+            self.0.add(&Duration::get_ref2(duration).0, overflow)?
+        } else {
+            let dur = Duration::from(duration)?;
+            self.0.add(&dur.0, overflow)?
+        };
+        Ok(plain_date_variant(v))
+    }
+
+    fn subtract(
+        &self,
+        duration: &mut tTJSVariant,
+        #[tjs(serde)] options: Option<PlainDateFromOptions>,
+    ) -> Result<tTJSVariant, Error> {
+        let overflow = options.and_then(|o| o.overflow).map(Into::into);
+        let v = if Duration::is_instance_of2(duration) {
+            self.0.subtract(&Duration::get_ref2(duration).0, overflow)?
+        } else {
+            let dur = Duration::from(duration)?;
+            self.0.subtract(&dur.0, overflow)?
+        };
+        Ok(plain_date_variant(v))
+    }
+
+    fn with(
+        &self,
+        info: &mut tTJSVariant,
+        #[tjs(serde)] options: Option<PlainDateFromOptions>,
+    ) -> Result<tTJSVariant, Error> {
+        if info.typ() != tTJSVariantType_tvtObject {
+            return Err(TypeError("PlainDate-like object").into());
+        }
+        let obj = info.as_object_no_add_ref();
+        if obj.is_null() {
+            return Err(TypeError("PlainDate-like object").into());
+        }
+        let obj_ref = unsafe { &mut (*obj) };
+        if obj_ref.get("calendar")?.is_some_and(|v| !v.is_void())
+            || obj_ref.get("timeZone")?.is_some_and(|v| !v.is_void())
+        {
+            return Err(TypeError("PlainDate.with() does not accept calendar or timeZone").into());
+        }
+        let info = de::from::<PlainDateWithInfo>(info)?;
+        let fields = parse_calendar_fields(
+            info.day,
+            info.era,
+            info.era_year,
+            info.month,
+            info.month_code,
+            info.year,
+        )?;
+        let overflow = options.and_then(|o| o.overflow).map(Into::into);
+        Ok(plain_date_variant(self.0.with(fields, overflow)?))
+    }
+
+    #[tjs(case = camel)]
+    fn with_calendar(&self, calendar: String) -> Result<tTJSVariant, Error> {
+        let cal = temporal_rs::Calendar::try_from_utf8(calendar.as_bytes())?;
+        Ok(plain_date_variant(self.0.with_calendar(cal)))
+    }
+
+    fn until(
+        &self,
+        other: &mut tTJSVariant,
+        options: Option<&mut tTJSVariant>,
+    ) -> Result<tTJSVariant, Error> {
+        let other = Self::from(other, None)?;
+        let opt = parse_plain_date_diff_opt(options)?;
+        Ok(duration_variant(self.0.until(&other.0, opt)?))
+    }
+
+    fn since(
+        &self,
+        other: &mut tTJSVariant,
+        options: Option<&mut tTJSVariant>,
+    ) -> Result<tTJSVariant, Error> {
+        let other = Self::from(other, None)?;
+        let opt = parse_plain_date_diff_opt(options)?;
+        Ok(duration_variant(self.0.since(&other.0, opt)?))
+    }
+
+    fn equals(&self, other: &mut tTJSVariant) -> Result<bool, Error> {
+        let other = Self::from(other, None)?;
+        Ok(self.0 == other.0)
+    }
+
+    #[tjs(case = camel)]
+    fn to_plain_date_time(
+        &self,
+        plain_time: Option<&mut tTJSVariant>,
+    ) -> Result<tTJSVariant, Error> {
+        let time = match plain_time {
+            Some(pt) => Some(PlainTime::from(pt)?.0),
+            _ => None,
+        };
+        let dt = self.0.to_plain_date_time(time)?;
+        let obj = PlainDateTime::create(PlainDateTime(dt));
+        let re = tTJSVariant::from(obj);
+        unsafe { (*obj).release() };
+        Ok(re)
+    }
+
+    #[tjs(case = camel)]
+    fn to_zoned_date_time(&self, item: &mut tTJSVariant) -> Result<tTJSVariant, Error> {
+        let (time_zone, plain_time) = if item.is_string() || ZonedDateTime::is_instance_of2(item) {
+            (parse_time_zone(item)?, None)
+        } else if item.is_object() {
+            let obj = item.as_object_no_add_ref();
+            if obj.is_null() {
+                return Err(TypeError("string or object with timeZone").into());
+            }
+            let obj_ref = unsafe { &mut (*obj) };
+            let mut tz_var = obj_ref
+                .get("timeZone")?
+                .filter(|v| !v.is_void())
+                .ok_or_else(|| Error::from(TypeError("timeZone must be specified")))?;
+            let tz = parse_time_zone(&mut tz_var)?;
+            let mut pt_var = obj_ref.get("plainTime")?;
+            let pt = match pt_var.as_mut() {
+                Some(v) if !v.is_void() => Some(PlainTime::from(v)?.0),
+                _ => None,
+            };
+            (tz, pt)
+        } else {
+            return Err(TypeError("string or object with timeZone").into());
+        };
+        let zdt = self.0.to_zoned_date_time(time_zone, plain_time)?;
+        let obj = ZonedDateTime::create(ZonedDateTime(zdt));
+        let re = tTJSVariant::from(obj);
+        unsafe { (*obj).release() };
+        Ok(re)
+    }
+
+    #[tjs(case = camel)]
+    fn to_plain_year_month(&self) -> Result<tTJSVariant, Error> {
+        let ym = self.0.to_plain_year_month()?;
+        let obj = PlainYearMonth::create(PlainYearMonth(ym));
+        let re = tTJSVariant::from(obj);
+        unsafe { (*obj).release() };
+        Ok(re)
+    }
+
+    #[tjs(case = camel)]
+    fn to_plain_month_day(&self) -> Result<tTJSVariant, Error> {
+        let md = self.0.to_plain_month_day()?;
+        let obj = PlainMonthDay::create(PlainMonthDay(md));
+        let re = tTJSVariant::from(obj);
+        unsafe { (*obj).release() };
+        Ok(re)
+    }
+
+    #[tjs(case = camel, serde)]
+    fn to_string(&self, options: Option<PlainDateToStringOptions>) -> String {
+        let display_calendar = options
+            .and_then(|o| o.calendar_name)
+            .map(Into::into)
+            .unwrap_or_default();
+        self.0.to_ixdtf_string(display_calendar)
+    }
+
+    #[tjs(case = camel, serde)]
+    fn to_locale_string(
+        &self,
+        locales: Option<locales::Locales>,
+        options: Option<locales::ToLocaleStringOptions>,
+    ) -> Result<String, Error> {
+        locales::format_plain_date(&self.0, locales, options)
+    }
+
+    #[tjs(rename = "toJSON")]
+    #[inline(always)]
+    fn to_json(&self) -> String {
+        self.0
+            .to_ixdtf_string(temporal_rs::options::DisplayCalendar::Auto)
+    }
 }
 
 impl Drop for PlainDate {
     fn drop(&mut self) {
         log!("PlainDate: dropped {:?}", self.0)
+    }
+}
+
+struct PlainTime(temporal_rs::PlainTime);
+
+#[derive(Deserialize)]
+struct PlainTimeFromInfo {
+    hour: Option<u8>,
+    minute: Option<u8>,
+    second: Option<u8>,
+    millisecond: Option<u16>,
+    microsecond: Option<u16>,
+    nanosecond: Option<u16>,
+}
+
+#[Tjs2Class]
+#[tjs(new = "Temporal.PlainTime", class_name = "Temporal.PlainTime")]
+impl PlainTime {
+    fn new(
+        hour: Option<i64>,
+        minute: Option<i64>,
+        second: Option<i64>,
+        millisecond: Option<i64>,
+        microsecond: Option<i64>,
+        nanosecond: Option<i64>,
+    ) -> Result<Self, Error> {
+        let hour = u8::try_from(hour.unwrap_or(0)).map_err(|_| TemporalError::range())?;
+        let minute = u8::try_from(minute.unwrap_or(0)).map_err(|_| TemporalError::range())?;
+        let second = u8::try_from(second.unwrap_or(0)).map_err(|_| TemporalError::range())?;
+        let millisecond =
+            u16::try_from(millisecond.unwrap_or(0)).map_err(|_| TemporalError::range())?;
+        let microsecond =
+            u16::try_from(microsecond.unwrap_or(0)).map_err(|_| TemporalError::range())?;
+        let nanosecond =
+            u16::try_from(nanosecond.unwrap_or(0)).map_err(|_| TemporalError::range())?;
+        Ok(Self(temporal_rs::PlainTime::try_new(
+            hour,
+            minute,
+            second,
+            millisecond,
+            microsecond,
+            nanosecond,
+        )?))
+    }
+
+    #[allow(non_upper_case_globals)]
+    fn from(info: &mut tTJSVariant) -> Result<Self, Error> {
+        match info.typ() {
+            tTJSVariantType_tvtObject => {
+                if Self::is_instance_of2(info) {
+                    return Ok(Self(Self::get_ref2(info).0));
+                } else if PlainDateTime::is_instance_of2(info) {
+                    return Ok(Self(PlainDateTime::get_ref2(info).0.to_plain_time()));
+                } else if ZonedDateTime::is_instance_of2(info) {
+                    return Ok(Self(ZonedDateTime::get_ref2(info).0.to_plain_time()));
+                }
+                let info = de::from::<PlainTimeFromInfo>(info)?;
+                let partial = temporal_rs::partial::PartialTime {
+                    hour: info.hour,
+                    minute: info.minute,
+                    second: info.second,
+                    millisecond: info.millisecond,
+                    microsecond: info.microsecond,
+                    nanosecond: info.nanosecond,
+                };
+                Ok(Self(temporal_rs::PlainTime::from_partial(partial, None)?))
+            }
+            tTJSVariantType_tvtString => {
+                let s = String::to_param(info)?;
+                Ok(Self(temporal_rs::PlainTime::from_str(&s)?))
+            }
+            _ => Err(
+                TypeError("string or PlainTime or PlainDateTime or ZonedDateTime or dict").into(),
+            ),
+        }
+    }
+}
+
+impl Drop for PlainTime {
+    fn drop(&mut self) {
+        log!("PlainTime: dropped {:?}", self.0)
+    }
+}
+
+struct PlainYearMonth(temporal_rs::PlainYearMonth);
+
+#[Tjs2Class]
+#[tjs(
+    new = "Temporal.PlainYearMonth",
+    class_name = "Temporal.PlainYearMonth"
+)]
+impl PlainYearMonth {
+    fn new(
+        year: i64,
+        month: i64,
+        calendar: Option<String>,
+        reference_day: Option<i64>,
+    ) -> Result<Self, Error> {
+        let year = i32::try_from(year).map_err(|_| TemporalError::range())?;
+        let month = u8::try_from(month).map_err(|_| TemporalError::range())?;
+        let reference_day = reference_day
+            .map(u8::try_from)
+            .transpose()
+            .map_err(|_| TemporalError::range())?;
+        let calendar = match calendar {
+            Some(c) => temporal_rs::Calendar::try_from_utf8(c.as_bytes())?,
+            None => temporal_rs::Calendar::ISO,
+        };
+        Ok(Self(temporal_rs::PlainYearMonth::try_new(
+            year,
+            month,
+            reference_day,
+            calendar,
+        )?))
+    }
+}
+
+impl Drop for PlainYearMonth {
+    fn drop(&mut self) {
+        log!("PlainYearMonth: dropped {:?}", self.0)
+    }
+}
+
+struct PlainMonthDay(temporal_rs::PlainMonthDay);
+
+#[Tjs2Class]
+#[tjs(new = "Temporal.PlainMonthDay", class_name = "Temporal.PlainMonthDay")]
+impl PlainMonthDay {
+    fn new(
+        month: i64,
+        day: i64,
+        calendar: Option<String>,
+        reference_year: Option<i64>,
+    ) -> Result<Self, Error> {
+        let month = u8::try_from(month).map_err(|_| TemporalError::range())?;
+        let day = u8::try_from(day).map_err(|_| TemporalError::range())?;
+        let reference_year = reference_year
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| TemporalError::range())?;
+        let calendar = match calendar {
+            Some(c) => temporal_rs::Calendar::try_from_utf8(c.as_bytes())?,
+            None => temporal_rs::Calendar::ISO,
+        };
+        Ok(Self(temporal_rs::PlainMonthDay::new_with_overflow(
+            month,
+            day,
+            calendar,
+            temporal_rs::options::Overflow::Reject,
+            reference_year,
+        )?))
+    }
+}
+
+impl Drop for PlainMonthDay {
+    fn drop(&mut self) {
+        log!("PlainMonthDay: dropped {:?}", self.0)
     }
 }
 
@@ -1173,6 +1691,30 @@ impl Temporal {
     #[tjs(static_member, case = pascal)]
     fn plain_date() -> tTJSVariant {
         let class = PlainDate::create_native_class().1;
+        let re = tTJSVariant::from(class);
+        unsafe { (*class).release() };
+        re
+    }
+
+    #[tjs(static_member, case = pascal)]
+    fn plain_time() -> tTJSVariant {
+        let class = PlainTime::create_native_class().1;
+        let re = tTJSVariant::from(class);
+        unsafe { (*class).release() };
+        re
+    }
+
+    #[tjs(static_member, case = pascal)]
+    fn plain_year_month() -> tTJSVariant {
+        let class = PlainYearMonth::create_native_class().1;
+        let re = tTJSVariant::from(class);
+        unsafe { (*class).release() };
+        re
+    }
+
+    #[tjs(static_member, case = pascal)]
+    fn plain_month_day() -> tTJSVariant {
+        let class = PlainMonthDay::create_native_class().1;
         let re = tTJSVariant::from(class);
         unsafe { (*class).release() };
         re

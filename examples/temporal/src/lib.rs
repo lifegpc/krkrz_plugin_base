@@ -953,6 +953,17 @@ impl Now {
             .plain_date_time_iso(time_zone)?;
         Ok(plain_date_time_variant(now))
     }
+
+    #[tjs(static_method, rename = "plainTimeISO")]
+    fn plain_time_iso(time_zone: Option<&mut tTJSVariant>) -> Result<tTJSVariant, Error> {
+        let time_zone = match time_zone {
+            Some(tz) if !tz.is_void() => Some(parse_time_zone(tz)?),
+            _ => None,
+        };
+        let now = temporal_rs::now::Now::new(temporal_rs::sys::LocalHostSystem)
+            .plain_time_iso(time_zone)?;
+        Ok(plain_time_variant(now))
+    }
 }
 
 struct PlainDate(temporal_rs::PlainDate);
@@ -1348,7 +1359,7 @@ impl PlainDate {
         plain_time: Option<&mut tTJSVariant>,
     ) -> Result<tTJSVariant, Error> {
         let time = match plain_time {
-            Some(pt) => Some(PlainTime::from(pt)?.0),
+            Some(pt) => Some(PlainTime::from(pt, None)?.0),
             _ => None,
         };
         let dt = self.0.to_plain_date_time(time)?;
@@ -1375,7 +1386,7 @@ impl PlainDate {
             let tz = parse_time_zone(&mut tz_var)?;
             let mut pt_var = obj_ref.get("plainTime")?;
             let pt = match pt_var.as_mut() {
-                Some(v) if !v.is_void() => Some(PlainTime::from(v)?.0),
+                Some(v) if !v.is_void() => Some(PlainTime::from(v, None)?.0),
                 _ => None,
             };
             (tz, pt)
@@ -1451,6 +1462,21 @@ struct PlainTimeFromInfo {
     nanosecond: Option<u16>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlainTimeToStringOptions {
+    fractional_second_digits: Option<FractionalSecondDigits>,
+    rounding_mode: Option<RoundingMode>,
+    smallest_unit: Option<Unit>,
+}
+
+fn plain_time_variant(value: temporal_rs::PlainTime) -> tTJSVariant {
+    let object = PlainTime::create(PlainTime(value));
+    let result = tTJSVariant::from(object);
+    unsafe { (*object).release() };
+    result
+}
+
 #[Tjs2Class]
 #[tjs(new = "Temporal.PlainTime", class_name = "Temporal.PlainTime")]
 impl PlainTime {
@@ -1481,8 +1507,18 @@ impl PlainTime {
         )?))
     }
 
+    #[tjs(static_method)]
+    fn compare(time1: &mut tTJSVariant, time2: &mut tTJSVariant) -> Result<i32, Error> {
+        let t1 = Self::from(time1, None)?;
+        let t2 = Self::from(time2, None)?;
+        Ok(std::cmp::Ord::cmp(&t1.0, &t2.0) as i8 as i32)
+    }
+
     #[allow(non_upper_case_globals)]
-    fn from(info: &mut tTJSVariant) -> Result<Self, Error> {
+    fn from(
+        info: &mut tTJSVariant,
+        #[tjs(serde)] options: Option<PlainDateFromOptions>,
+    ) -> Result<Self, Error> {
         match info.typ() {
             tTJSVariantType_tvtObject => {
                 if Self::is_instance_of2(info) {
@@ -1501,7 +1537,10 @@ impl PlainTime {
                     microsecond: info.microsecond,
                     nanosecond: info.nanosecond,
                 };
-                Ok(Self(temporal_rs::PlainTime::from_partial(partial, None)?))
+                let overflow = options.and_then(|o| o.overflow).map(Into::into);
+                Ok(Self(temporal_rs::PlainTime::from_partial(
+                    partial, overflow,
+                )?))
             }
             tTJSVariantType_tvtString => {
                 let s = String::to_param(info)?;
@@ -1511,6 +1550,169 @@ impl PlainTime {
                 TypeError("string or PlainTime or PlainDateTime or ZonedDateTime or dict").into(),
             ),
         }
+    }
+
+    fn get_hour(&self) -> i32 {
+        i32::from(self.0.hour())
+    }
+
+    fn get_minute(&self) -> i32 {
+        i32::from(self.0.minute())
+    }
+
+    fn get_second(&self) -> i32 {
+        i32::from(self.0.second())
+    }
+
+    fn get_millisecond(&self) -> i32 {
+        i32::from(self.0.millisecond())
+    }
+
+    fn get_microsecond(&self) -> i32 {
+        i32::from(self.0.microsecond())
+    }
+
+    fn get_nanosecond(&self) -> i32 {
+        i32::from(self.0.nanosecond())
+    }
+
+    fn add(&self, duration: &mut tTJSVariant) -> Result<tTJSVariant, Error> {
+        let v = if Duration::is_instance_of2(duration) {
+            self.0.add(&Duration::get_ref2(duration).0)?
+        } else {
+            let dur = Duration::from(duration)?;
+            self.0.add(&dur.0)?
+        };
+        Ok(plain_time_variant(v))
+    }
+
+    fn subtract(&self, duration: &mut tTJSVariant) -> Result<tTJSVariant, Error> {
+        let v = if Duration::is_instance_of2(duration) {
+            self.0.subtract(&Duration::get_ref2(duration).0)?
+        } else {
+            let dur = Duration::from(duration)?;
+            self.0.subtract(&dur.0)?
+        };
+        Ok(plain_time_variant(v))
+    }
+
+    fn with(
+        &self,
+        info: &mut tTJSVariant,
+        #[tjs(serde)] options: Option<PlainDateFromOptions>,
+    ) -> Result<tTJSVariant, Error> {
+        if info.typ() != tTJSVariantType_tvtObject {
+            return Err(TypeError("PlainTime-like object").into());
+        }
+        let obj = info.as_object_no_add_ref();
+        if obj.is_null() {
+            return Err(TypeError("PlainTime-like object").into());
+        }
+        let obj_ref = unsafe { &mut (*obj) };
+        if obj_ref.get("calendar")?.is_some_and(|v| !v.is_void())
+            || obj_ref.get("timeZone")?.is_some_and(|v| !v.is_void())
+        {
+            return Err(TypeError("PlainTime.with() does not accept calendar or timeZone").into());
+        }
+        let info = de::from::<PlainTimeFromInfo>(info)?;
+        let partial = temporal_rs::partial::PartialTime {
+            hour: info.hour,
+            minute: info.minute,
+            second: info.second,
+            millisecond: info.millisecond,
+            microsecond: info.microsecond,
+            nanosecond: info.nanosecond,
+        };
+        let overflow = options.and_then(|o| o.overflow).map(Into::into);
+        Ok(plain_time_variant(self.0.with(partial, overflow)?))
+    }
+
+    fn round(&self, round_to: &mut tTJSVariant) -> Result<tTJSVariant, Error> {
+        let mut opt = temporal_rs::options::RoundingOptions::default();
+        if round_to.is_string() {
+            opt.smallest_unit = Some(de::from::<Unit>(round_to)?.to_unit());
+        } else {
+            let obj = round_to.as_object_no_add_ref();
+            if obj.is_null() {
+                return Err(TypeError("string or object").into());
+            }
+            let obj_ref = unsafe { &mut (*obj) };
+            obj_ref
+                .with_get_serde("smallestUnit", |s: Unit| {
+                    opt.smallest_unit = Some(s.to_unit());
+                })?
+                .ok_or_else(|| Error::from("smallestUnit must specified."))?;
+            let mut t = obj_ref.get("roundingIncrement")?;
+            if let Some(t) = t.as_mut().filter(|v| !v.is_void()) {
+                let inc = u32::try_from(parse_duration_integer(t)?)
+                    .map_err(|_| Error::from(TemporalError::range()))?;
+                opt.increment = Some(temporal_rs::options::RoundingIncrement::try_new(inc)?);
+            }
+            obj_ref.with_get_serde("roundingMode", |s: RoundingMode| {
+                opt.rounding_mode = Some(s.to_rounding_mode());
+            })?;
+        }
+        Ok(plain_time_variant(self.0.round(opt)?))
+    }
+
+    fn until(
+        &self,
+        other: &mut tTJSVariant,
+        options: Option<&mut tTJSVariant>,
+    ) -> Result<tTJSVariant, Error> {
+        let other = Self::from(other, None)?;
+        let opt = parse_plain_date_diff_opt(options)?;
+        Ok(duration_variant(self.0.until(&other.0, opt)?))
+    }
+
+    fn since(
+        &self,
+        other: &mut tTJSVariant,
+        options: Option<&mut tTJSVariant>,
+    ) -> Result<tTJSVariant, Error> {
+        let other = Self::from(other, None)?;
+        let opt = parse_plain_date_diff_opt(options)?;
+        Ok(duration_variant(self.0.since(&other.0, opt)?))
+    }
+
+    fn equals(&self, other: &mut tTJSVariant) -> Result<bool, Error> {
+        let other = Self::from(other, None)?;
+        Ok(self.0 == other.0)
+    }
+
+    #[tjs(case = camel, serde)]
+    fn to_string(&self, options: Option<PlainTimeToStringOptions>) -> Result<String, Error> {
+        let options = options.unwrap_or_default();
+        let precision = options
+            .fractional_second_digits
+            .map(|p| p.to_precision())
+            .transpose()?
+            .unwrap_or(temporal_rs::parsers::Precision::Auto);
+        let rounding_mode = options.rounding_mode.map(|m| m.to_rounding_mode());
+        let smallest_unit = options.smallest_unit.map(|u| u.to_unit());
+        Ok(self
+            .0
+            .to_ixdtf_string(temporal_rs::options::ToStringRoundingOptions {
+                precision,
+                smallest_unit,
+                rounding_mode,
+            })?)
+    }
+
+    #[tjs(case = camel, serde)]
+    fn to_locale_string(
+        &self,
+        locales: Option<locales::Locales>,
+        options: Option<locales::ToLocaleStringOptions>,
+    ) -> Result<String, Error> {
+        locales::format_plain_time(&self.0, locales, options)
+    }
+
+    #[tjs(rename = "toJSON")]
+    fn to_json(&self) -> Result<String, Error> {
+        Ok(self
+            .0
+            .to_ixdtf_string(temporal_rs::options::ToStringRoundingOptions::default())?)
     }
 }
 
@@ -2120,7 +2322,7 @@ impl PlainDateTime {
     #[tjs(case = camel)]
     fn with_plain_time(&self, plain_time: Option<&mut tTJSVariant>) -> Result<tTJSVariant, Error> {
         let time = match plain_time {
-            Some(pt) if !pt.is_void() => Some(PlainTime::from(pt)?.0),
+            Some(pt) if !pt.is_void() => Some(PlainTime::from(pt, None)?.0),
             _ => None,
         };
         Ok(plain_date_time_variant(self.0.with_time(time)?))

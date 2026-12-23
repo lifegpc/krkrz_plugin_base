@@ -4,7 +4,7 @@ mod icu_impl {
     pub use icu::datetime::DateTimeFormatter;
     pub use icu::datetime::fieldsets::builder::{DateFields, FieldSetBuilder, ZoneStyle};
     pub use icu::datetime::fieldsets::enums::{
-        CompositeFieldSet, DateAndTimeFieldSet, DateFieldSet,
+        CompositeFieldSet, DateAndTimeFieldSet, DateFieldSet, TimeFieldSet,
     };
     pub use icu::datetime::options::{Length, SubsecondDigits, TimePrecision, YearStyle};
     pub use icu::locale::Locale;
@@ -367,6 +367,66 @@ fn build_date_field_set(options: &ToLocaleStringOptions) -> Result<DateFieldSet,
 
     builder
         .build_date()
+        .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)))
+}
+
+#[cfg(feature = "locales")]
+fn build_time_field_set(options: &ToLocaleStringOptions) -> Result<TimeFieldSet, Error> {
+    let mut builder = FieldSetBuilder::default();
+
+    if options.has_style() {
+        if let Some(ts) = options.time_style {
+            builder.time_precision = Some(match ts {
+                DateTimeStyle::Full | DateTimeStyle::Long | DateTimeStyle::Medium => {
+                    TimePrecision::Second
+                }
+                DateTimeStyle::Short => TimePrecision::Minute,
+            });
+            builder.length = Some(match ts {
+                DateTimeStyle::Full | DateTimeStyle::Long => Length::Long,
+                DateTimeStyle::Medium => Length::Medium,
+                DateTimeStyle::Short => Length::Short,
+            });
+        } else {
+            builder.time_precision = Some(TimePrecision::Second);
+            builder.length = Some(Length::Short);
+        }
+        return builder
+            .build_time()
+            .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)));
+    }
+
+    let has_time = options.hour.is_some()
+        || options.minute.is_some()
+        || options.second.is_some()
+        || options.fractional_second_digits.is_some()
+        || options.day_period.is_some();
+
+    if !has_time {
+        builder.time_precision = Some(TimePrecision::Second);
+        return builder
+            .build_time()
+            .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)));
+    }
+
+    builder.time_precision = Some(if let Some(d) = options.fractional_second_digits {
+        let subsec = match d {
+            1 => SubsecondDigits::S1,
+            2 => SubsecondDigits::S2,
+            3 => SubsecondDigits::S3,
+            _ => SubsecondDigits::S3,
+        };
+        TimePrecision::Subsecond(subsec)
+    } else if options.second.is_some() {
+        TimePrecision::Second
+    } else if options.minute.is_some() {
+        TimePrecision::Minute
+    } else {
+        TimePrecision::Hour
+    });
+
+    builder
+        .build_time()
         .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)))
 }
 
@@ -760,6 +820,35 @@ pub fn format_plain_date(
 }
 
 #[cfg(feature = "locales")]
+pub fn format_plain_time(
+    plain_time: &temporal_rs::PlainTime,
+    locales: Option<Locales>,
+    options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    let options = options.unwrap_or_default();
+    options.validate()?;
+
+    let locale = resolve_locale(locales, &options)?;
+    let field_set = build_time_field_set(&options)?;
+
+    let subsec_ns = (plain_time.millisecond() as u32) * 1_000_000
+        + (plain_time.microsecond() as u32) * 1_000
+        + (plain_time.nanosecond() as u32);
+    let time = Time::try_new(
+        plain_time.hour(),
+        plain_time.minute(),
+        plain_time.second(),
+        subsec_ns,
+    )
+    .map_err(|e| Error::Error(format!("Failed to convert time: {}", e)))?;
+
+    let dtf = DateTimeFormatter::try_new(locale.into(), field_set)
+        .map_err(|e| Error::Error(format!("Failed to create DateTimeFormatter: {}", e)))?;
+
+    Ok(dtf.format(&time).to_string())
+}
+
+#[cfg(feature = "locales")]
 pub fn format_plain_date_time(
     plain_date_time: &temporal_rs::PlainDateTime,
     locales: Option<Locales>,
@@ -1105,6 +1194,15 @@ pub fn format_plain_date_time(
 #[cfg(not(feature = "locales"))]
 pub fn format_plain_month_day(
     _plain_month_day: &temporal_rs::PlainMonthDay,
+    _locales: Option<Locales>,
+    _options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    Err("locales feature is not enabled".into())
+}
+
+#[cfg(not(feature = "locales"))]
+pub fn format_plain_time(
+    _plain_time: &temporal_rs::PlainTime,
     _locales: Option<Locales>,
     _options: Option<ToLocaleStringOptions>,
 ) -> Result<String, Error> {

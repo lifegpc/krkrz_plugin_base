@@ -2,6 +2,10 @@
 
 A Kirikiri Z (`krkrz`) plugin exposing a [TC39 Temporal](https://tc39.es/proposal-temporal/)-style API, built on [`temporal_rs`](https://crates.io/crates/temporal_rs) and `krkrz_plugin_base`.
 
+## API
+
+The API follows the standard [Temporal](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal) object (see MDN). Except that `valueOf()` is not provided, all other APIs behave the same as documented there (subject to the `toLocaleString` limitations of the selected locale feature below).
+
 ## Loading the Plugin
 
 ```tjs
@@ -12,15 +16,15 @@ Linking registers the global `Temporal` object with `Temporal.Instant`, `Tempora
 
 ## Cargo Features
 
-All features are disabled by default.
+Only `locales` is enabled by default; the others are opt-in.
 
 | Feature      | Description |
 |--------------|-------------|
 | `drop`       | Enables the `impl Drop` of the wrapper types, which logs a message each time an object is dropped (for debugging). |
-| `locales`    | `toLocaleString` / duration formatting via ICU4X (`icu`). Full-featured, but larger binary. |
+| `locales` (default) | `toLocaleString` / duration formatting via ICU4X (`icu`). Full-featured, but larger binary. |
 | `winlocales` | `toLocaleString` / duration formatting via the Windows NLS API (`GetDateFormatEx`, `GetTimeFormatEx`, `GetDurationFormatEx`). Small binary, no ICU data. Windows only. |
 
-`locales` and `winlocales` are mutually exclusive: enabling both is a compile error. `winlocales` on a non-Windows target is also a compile error. If neither is enabled, `toLocaleString` returns a "feature is not enabled" error.
+`locales` and `winlocales` are mutually exclusive: enabling both is a compile error, so use `--no-default-features` when enabling `winlocales`. `winlocales` on a non-Windows target is also a compile error. If neither is enabled (`--no-default-features` without `winlocales`), `toLocaleString` returns a "feature is not enabled" error.
 
 ## `winlocales` Limitations
 

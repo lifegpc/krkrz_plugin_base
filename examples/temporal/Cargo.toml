@@ -7,7 +7,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [features]
-default = []
+default = ["locales"]
 drop = []
 locales = ["dep:icu", "dep:sys-locale", "dep:writeable"]
 winlocales = ["dep:windows-sys"]

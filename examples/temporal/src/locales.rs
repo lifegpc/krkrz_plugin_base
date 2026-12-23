@@ -3,7 +3,9 @@ mod icu_impl {
     pub use icu::calendar::Date;
     pub use icu::datetime::DateTimeFormatter;
     pub use icu::datetime::fieldsets::builder::{DateFields, FieldSetBuilder, ZoneStyle};
-    pub use icu::datetime::fieldsets::enums::{CompositeFieldSet, DateFieldSet};
+    pub use icu::datetime::fieldsets::enums::{
+        CompositeFieldSet, DateAndTimeFieldSet, DateFieldSet,
+    };
     pub use icu::datetime::options::{Length, SubsecondDigits, TimePrecision, YearStyle};
     pub use icu::locale::Locale;
     pub use icu::locale::extensions::unicode::{Value, key};
@@ -369,6 +371,128 @@ fn build_date_field_set(options: &ToLocaleStringOptions) -> Result<DateFieldSet,
 }
 
 #[cfg(feature = "locales")]
+fn build_date_and_time_field_set(
+    options: &ToLocaleStringOptions,
+) -> Result<DateAndTimeFieldSet, Error> {
+    let mut builder = FieldSetBuilder::default();
+
+    if options.has_style() {
+        if let Some(ds) = options.date_style {
+            builder.date_fields = Some(match ds {
+                DateTimeStyle::Full => DateFields::YMDE,
+                DateTimeStyle::Long | DateTimeStyle::Medium | DateTimeStyle::Short => {
+                    DateFields::YMD
+                }
+            });
+            builder.length = Some(match ds {
+                DateTimeStyle::Full | DateTimeStyle::Long => Length::Long,
+                DateTimeStyle::Medium => Length::Medium,
+                DateTimeStyle::Short => Length::Short,
+            });
+        }
+        if let Some(ts) = options.time_style {
+            builder.time_precision = Some(match ts {
+                DateTimeStyle::Full | DateTimeStyle::Long | DateTimeStyle::Medium => {
+                    TimePrecision::Second
+                }
+                DateTimeStyle::Short => TimePrecision::Minute,
+            });
+            if builder.length.is_none() {
+                builder.length = Some(match ts {
+                    DateTimeStyle::Full | DateTimeStyle::Long => Length::Long,
+                    DateTimeStyle::Medium => Length::Medium,
+                    DateTimeStyle::Short => Length::Short,
+                });
+            }
+        }
+        return builder
+            .build_date_and_time()
+            .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)));
+    }
+
+    if !options.has_components() {
+        builder.date_fields = Some(DateFields::YMD);
+        builder.length = Some(Length::Short);
+        builder.time_precision = Some(TimePrecision::Second);
+        return builder
+            .build_date_and_time()
+            .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)));
+    }
+
+    let has_y = options.year.is_some();
+    let has_m = options.month.is_some();
+    let has_d = options.day.is_some();
+    let has_e = options.weekday.is_some();
+
+    builder.date_fields = match (has_y, has_m, has_d, has_e) {
+        (false, false, false, false) => None,
+        (true, true, true, true) => Some(DateFields::YMDE),
+        (true, true, true, false) => Some(DateFields::YMD),
+        (false, true, true, true) => Some(DateFields::MDE),
+        (false, true, true, false) => Some(DateFields::MD),
+        (false, false, true, true) => Some(DateFields::DE),
+        (false, false, true, false) => Some(DateFields::D),
+        (false, false, false, true) => Some(DateFields::E),
+        (true, true, false, false) => Some(DateFields::YM),
+        (true, false, false, false) => Some(DateFields::Y),
+        (false, true, false, false) => Some(DateFields::M),
+        _ => Some(DateFields::YMD),
+    };
+
+    if has_y || options.era.is_some() {
+        builder.year_style = Some(match (options.year, options.era) {
+            (_, Some(_)) => YearStyle::WithEra,
+            (Some(Numeric2Digit::TwoDigit), None) => YearStyle::Auto,
+            (Some(Numeric2Digit::Numeric), None) | (None, None) => YearStyle::Full,
+        });
+    }
+
+    if builder.date_fields.is_some() {
+        builder.length = Some(
+            if matches!(options.month, Some(MonthFormat::Long))
+                || matches!(options.weekday, Some(TextWidth::Long))
+            {
+                Length::Long
+            } else if matches!(options.month, Some(MonthFormat::Short))
+                || matches!(options.weekday, Some(TextWidth::Short))
+            {
+                Length::Medium
+            } else {
+                Length::Short
+            },
+        );
+    }
+
+    let has_time = options.hour.is_some()
+        || options.minute.is_some()
+        || options.second.is_some()
+        || options.fractional_second_digits.is_some()
+        || options.day_period.is_some();
+
+    if has_time {
+        builder.time_precision = Some(if let Some(d) = options.fractional_second_digits {
+            let subsec = match d {
+                1 => SubsecondDigits::S1,
+                2 => SubsecondDigits::S2,
+                3 => SubsecondDigits::S3,
+                _ => SubsecondDigits::S3,
+            };
+            TimePrecision::Subsecond(subsec)
+        } else if options.second.is_some() {
+            TimePrecision::Second
+        } else if options.minute.is_some() {
+            TimePrecision::Minute
+        } else {
+            TimePrecision::Hour
+        });
+    }
+
+    builder
+        .build_date_and_time()
+        .map_err(|e| Error::Error(format!("Invalid format options: {:?}", e)))
+}
+
+#[cfg(feature = "locales")]
 fn build_field_set_impl(
     options: &ToLocaleStringOptions,
     default_time: bool,
@@ -584,6 +708,41 @@ pub fn format_plain_date(
         .map_err(|e| Error::Error(format!("Failed to create DateTimeFormatter: {}", e)))?;
 
     Ok(dtf.format(&date).to_string())
+}
+
+#[cfg(feature = "locales")]
+pub fn format_plain_date_time(
+    plain_date_time: &temporal_rs::PlainDateTime,
+    locales: Option<Locales>,
+    options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    let options = options.unwrap_or_default();
+    options.validate()?;
+
+    let mut locale = resolve_locale(locales, &options)?;
+    let cal_id = plain_date_time.calendar().identifier();
+    if cal_id != "iso8601" && options.calendar.is_none() {
+        if let Ok(val) = Value::try_from_str(cal_id) {
+            locale.extensions.unicode.keywords.set(key!("ca"), val);
+        }
+    }
+
+    let field_set = build_date_and_time_field_set(&options)?;
+    let iso_dt = plain_date_time.with_calendar(temporal_rs::Calendar::ISO);
+    let date = Date::try_new_iso(iso_dt.year(), iso_dt.month(), iso_dt.day())
+        .map_err(|e| Error::Error(format!("Failed to convert date: {}", e)))?;
+
+    let subsec_ns = (iso_dt.millisecond() as u32) * 1_000_000
+        + (iso_dt.microsecond() as u32) * 1_000
+        + (iso_dt.nanosecond() as u32);
+    let time = Time::try_new(iso_dt.hour(), iso_dt.minute(), iso_dt.second(), subsec_ns)
+        .map_err(|e| Error::Error(format!("Failed to convert time: {}", e)))?;
+
+    let icu_dt = icu::time::DateTime { date, time };
+    let dtf = DateTimeFormatter::try_new(locale.into(), field_set)
+        .map_err(|e| Error::Error(format!("Failed to create DateTimeFormatter: {}", e)))?;
+
+    Ok(dtf.format(&icu_dt).to_string())
 }
 
 #[cfg(feature = "locales")]
@@ -848,6 +1007,15 @@ pub fn format_instant(
 #[cfg(not(feature = "locales"))]
 pub fn format_plain_date(
     _plain_date: &temporal_rs::PlainDate,
+    _locales: Option<Locales>,
+    _options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    Err("locales feature is not enabled".into())
+}
+
+#[cfg(not(feature = "locales"))]
+pub fn format_plain_date_time(
+    _plain_date_time: &temporal_rs::PlainDateTime,
     _locales: Option<Locales>,
     _options: Option<ToLocaleStringOptions>,
 ) -> Result<String, Error> {

@@ -799,25 +799,15 @@ fn build_field_set_impl(
 }
 
 #[cfg(feature = "locales")]
-pub fn format_instant(
-    instant: &temporal_rs::Instant,
-    locales: Option<Locales>,
-    options: Option<ToLocaleStringOptions>,
+fn format_zdt_with_icu(
+    zdt: &temporal_rs::ZonedDateTime,
+    locale: Locale,
+    field_set: CompositeFieldSet,
 ) -> Result<String, Error> {
-    let options = options.unwrap_or_default();
-    options.validate()?;
-
-    let locale = resolve_locale(locales, &options)?;
-    let field_set = build_field_set_impl(&options, true)?;
-
-    let time_zone = match &options.time_zone {
-        Some(tz) => temporal_rs::TimeZone::try_from_str(tz)?,
-        None => temporal_rs::now::Now::new(temporal_rs::sys::LocalHostSystem).time_zone()?,
-    };
-
-    let zdt = instant.to_zoned_date_time_iso(time_zone)?;
-
-    let date = Date::try_new_iso(zdt.year(), zdt.month(), zdt.day())
+    let iso_date = zdt
+        .to_plain_date()
+        .with_calendar(temporal_rs::Calendar::ISO);
+    let date = Date::try_new_iso(iso_date.year(), iso_date.month(), iso_date.day())
         .map_err(|e| Error::Error(format!("Failed to convert date: {}", e)))?;
 
     let subsec_ns = (zdt.millisecond() as u32) * 1_000_000
@@ -846,6 +836,51 @@ pub fn format_instant(
         .map_err(|e| Error::Error(format!("Failed to create DateTimeFormatter: {}", e)))?;
 
     Ok(dtf.format(&icu_zdt).to_string())
+}
+
+#[cfg(feature = "locales")]
+pub fn format_instant(
+    instant: &temporal_rs::Instant,
+    locales: Option<Locales>,
+    options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    let options = options.unwrap_or_default();
+    options.validate()?;
+
+    let locale = resolve_locale(locales, &options)?;
+    let field_set = build_field_set_impl(&options, true)?;
+
+    let time_zone = match &options.time_zone {
+        Some(tz) => temporal_rs::TimeZone::try_from_str(tz)?,
+        None => temporal_rs::now::Now::new(temporal_rs::sys::LocalHostSystem).time_zone()?,
+    };
+
+    let zdt = instant.to_zoned_date_time_iso(time_zone)?;
+    format_zdt_with_icu(&zdt, locale, field_set)
+}
+
+#[cfg(feature = "locales")]
+pub fn format_zoned_date_time(
+    zdt: &temporal_rs::ZonedDateTime,
+    locales: Option<Locales>,
+    options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    let options = options.unwrap_or_default();
+    options.validate()?;
+    if options.time_zone.is_some() {
+        return Err("timeZone option is not allowed for ZonedDateTime.toLocaleString".into());
+    }
+
+    let mut locale = resolve_locale(locales, &options)?;
+    let cal_id = zdt.calendar().identifier();
+    if cal_id != "iso8601" && options.calendar.is_none() {
+        if let Ok(val) = Value::try_from_str(cal_id) {
+            locale.extensions.unicode.keywords.set(key!("ca"), val);
+        }
+    }
+
+    let field_set = build_field_set_impl(&options, true)?;
+    format_zdt_with_icu(zdt, locale, field_set)
 }
 
 #[cfg(feature = "locales")]
@@ -1299,6 +1334,15 @@ pub fn format_plain_time(
 #[cfg(not(feature = "locales"))]
 pub fn format_plain_year_month(
     _plain_year_month: &temporal_rs::PlainYearMonth,
+    _locales: Option<Locales>,
+    _options: Option<ToLocaleStringOptions>,
+) -> Result<String, Error> {
+    Err("locales feature is not enabled".into())
+}
+
+#[cfg(not(feature = "locales"))]
+pub fn format_zoned_date_time(
+    _zdt: &temporal_rs::ZonedDateTime,
     _locales: Option<Locales>,
     _options: Option<ToLocaleStringOptions>,
 ) -> Result<String, Error> {

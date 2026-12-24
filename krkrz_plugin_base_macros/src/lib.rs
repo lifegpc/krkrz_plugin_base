@@ -2094,6 +2094,24 @@ pub fn tjs2_function(attrs: TokenStream, input: TokenStream) -> TokenStream {
                     }
                     TJS_S_OK
                 }
+                fn is_instance_of(
+                    &mut self,
+                    _flag: tjs_uint32,
+                    membername: *const tjs_char,
+                    _hint: *mut tjs_uint32,
+                    classname: *const tjs_char,
+                    _objthis: *mut iTJSDispatch2,
+                ) -> tjs_error {
+                    function_is_instance_of(membername, classname)
+                }
+                fn class_instance_info(
+                    &mut self,
+                    flag: tjs_uint32,
+                    num: tjs_uint,
+                    value: *mut tTJSVariant,
+                ) -> tjs_error {
+                    function_class_instance_info(flag, num, value)
+                }
             }
 
             tTJSDispatch::new(Wrapper {})

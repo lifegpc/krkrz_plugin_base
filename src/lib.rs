@@ -32,6 +32,41 @@ pub use param::TjsParam;
 #[cfg(feature = "serde")]
 pub use value::TJSVariant;
 
+/// Implements `ClassInstanceInfo` for plain function objects.
+///
+/// Function objects only have one class, `Function`: `TJS_CII_GET` with
+/// `num == 0` returns its name.
+pub fn function_class_instance_info(
+    flag: tjs_uint32,
+    num: tjs_uint,
+    value: *mut tTJSVariant,
+) -> tjs_error {
+    if flag == TJS_CII_GET as tjs_uint32 {
+        if num == 0 {
+            if let Some(value) = unsafe { value.as_mut() } {
+                value.assign(tjs_w!("Function"));
+                return TJS_S_OK;
+            }
+        }
+        return TJS_E_FAIL;
+    }
+    TJS_E_FAIL
+}
+/// Implements `IsInstanceOf` for plain function objects.
+///
+/// With a null `membername`, the object is an instance of `Function`; any other class name yields `TJS_S_FALSE`.
+pub fn function_is_instance_of(
+    membername: *const tjs_char,
+    classname: *const tjs_char,
+) -> tjs_error {
+    if membername.is_null() && !classname.is_null() {
+        let is_func = unsafe { TJS_stricmp(classname, tjs_w!("Function")) == 0 };
+        if is_func {
+            return TJS_S_TRUE;
+        }
+    }
+    TJS_S_FALSE
+}
 /// Log message to TVP
 ///
 /// Line break is not needed at the end of message.

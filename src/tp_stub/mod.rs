@@ -4912,6 +4912,16 @@ impl Default for tTJSVariantClosure {
     }
 }
 
+impl PartialEq for tTJSVariant {
+    fn eq(&self, other: &Self) -> bool {
+        self.equal(other).as_integer() != 0
+    }
+
+    fn ne(&self, other: &Self) -> bool {
+        self.not_equal(other).as_integer() != 0
+    }
+}
+
 impl PartialEq for tTJSVariantClosure {
     fn eq(&self, other: &Self) -> bool {
         self.Object == other.Object && self.ObjThis == other.ObjThis

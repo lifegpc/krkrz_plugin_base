@@ -85,6 +85,41 @@ pub fn function_is_instance_of(
     }
     TJS_S_FALSE
 }
+/// Implements `ClassInstanceInfo` for native property objects.
+///
+/// Property objects only have one class, `Property`: `TJS_CII_GET` with
+/// `num == 0` returns its name.
+pub fn property_class_instance_info(
+    flag: tjs_uint32,
+    num: tjs_uint,
+    value: *mut tTJSVariant,
+) -> tjs_error {
+    if flag == TJS_CII_GET as tjs_uint32 {
+        if num == 0 {
+            if let Some(value) = unsafe { value.as_mut() } {
+                value.assign(tjs_w!("Property"));
+                return TJS_S_OK;
+            }
+        }
+        return TJS_E_FAIL;
+    }
+    TJS_E_FAIL
+}
+/// Implements `IsInstanceOf` for native property objects.
+///
+/// With a null `membername`, the object is an instance of `Property`; any other class name yields `TJS_S_FALSE`.
+pub fn property_is_instance_of(
+    membername: *const tjs_char,
+    classname: *const tjs_char,
+) -> tjs_error {
+    if membername.is_null() && !classname.is_null() {
+        let is_prop = unsafe { TJS_stricmp(classname, tjs_w!("Property")) == 0 };
+        if is_prop {
+            return TJS_S_TRUE;
+        }
+    }
+    TJS_S_FALSE
+}
 /// Log message to TVP
 ///
 /// Line break is not needed at the end of message.

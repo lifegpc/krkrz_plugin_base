@@ -5,7 +5,7 @@ use std::ptr;
 use std::str::FromStr;
 
 static mut GLOBAL_REF_COUNT_AT_INIT: tjs_int = 0;
-generate_origin_static_block!(b_tree_map);
+generate_origin_static_block!(b_tree_map, vec_deque);
 
 struct Ranges<T: FromStr = String>(Bound<T>, Bound<T>);
 
@@ -274,11 +274,176 @@ impl BTreeMap {
     }
 }
 
+struct VecDeque(std::collections::VecDeque<tTJSVariant>);
+
+#[Tjs2Class]
+#[tjs(dispatch)]
+impl VecDeque {
+    fn new() -> Self {
+        Self(Default::default())
+    }
+
+    fn append(&mut self, another: &mut tTJSVariant) {
+        if !Self::is_instance_of2(another) {
+            throw_exception_message("another is not VecDeque.");
+        }
+        self.0.append(&mut Self::get_ref2(another).0)
+    }
+
+    fn get_back(&self) -> tTJSVariant {
+        self.0.back().cloned().unwrap_or_default()
+    }
+
+    fn set_back(&mut self, v: &mut tTJSVariant) {
+        match self.0.back_mut() {
+            Some(a) => {
+                a.assign(&*v);
+            }
+            None => {
+                self.0.push_back(v.clone());
+            }
+        }
+    }
+
+    fn capacity(&self) -> u128 {
+        self.0.capacity() as u128
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn contains(&self, value: &mut tTJSVariant) -> bool {
+        self.0.contains(value)
+    }
+
+    fn get_front(&self) -> tTJSVariant {
+        self.0.front().cloned().unwrap_or_default()
+    }
+
+    fn set_front(&mut self, v: &mut tTJSVariant) {
+        match self.0.front_mut() {
+            Some(a) => {
+                a.assign(&*v);
+            }
+            None => {
+                self.0.push_front(v.clone());
+            }
+        }
+    }
+
+    fn get(&mut self, index: u128) -> tTJSVariant {
+        self.0.get(index as usize).cloned().unwrap_or_default()
+    }
+
+    fn push_back(&mut self, value: &mut tTJSVariant) {
+        self.0.push_back(value.clone());
+    }
+
+    fn push_front(&mut self, value: &mut tTJSVariant) {
+        self.0.push_front(value.clone());
+    }
+
+    fn to_array(&self) -> tTJSVariant {
+        let mut d = tTJSVariant::new();
+        let s = ttstr::from(tjs_w!("return new Array();"));
+        unsafe { TVPExecuteScript(&s, &mut d) };
+        let o = d.as_object_no_add_ref();
+        for i in self.0.iter() {
+            let mut i = i.clone();
+            let mut args = [&mut i as *mut _];
+            let re = unsafe {
+                (*o).func_call(
+                    0,
+                    tjs_w!("add"),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    args.len() as i32,
+                    args.as_mut_ptr(),
+                    o,
+                )
+            };
+            if TJS_FAILED(re) {
+                throw_exception_message!("Failed to add item to array: {re}");
+            }
+        }
+        d
+    }
+
+    #[tjs(object_dispatch)]
+    fn prop_get(
+        &self,
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        if !result.is_null() {
+            let result = unsafe { &mut *result };
+            let s = ttstr::from(membername).to_string();
+            match s.parse::<usize>() {
+                Ok(index) => {
+                    match self.0.get(index) {
+                        Some(r) => result.assign(r),
+                        None => result.assign(()),
+                    };
+                    TJS_S_OK
+                }
+                Err(_) => TJS_E_MEMBERNOTFOUND,
+            }
+        } else {
+            TJS_S_OK
+        }
+    }
+    #[tjs(object_dispatch)]
+    fn prop_set(
+        &mut self,
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        param: *const tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        if membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        let s = ttstr::from(membername).to_string();
+        let index = match s.parse::<usize>() {
+            Ok(i) => i,
+            Err(_) => {
+                return TJS_E_MEMBERNOTFOUND;
+            }
+        };
+        let p = if param.is_null() {
+            tTJSVariant::new()
+        } else {
+            tTJSVariant::from(unsafe { &*param })
+        };
+        if let Some(i) = self.0.get_mut(index) {
+            i.assign(p);
+        } else {
+            for _ in 0..(index - self.0.len()) {
+                self.0.push_back(tTJSVariant::new());
+            }
+            self.0.push_back(p);
+        }
+        TJS_S_OK
+    }
+}
+
 #[unsafe(export_name = "V2Link")]
 unsafe extern "system-unwind" fn v2_link(exporter: *mut iTVPFunctionExporter) -> i32 {
     unsafe { TVPInitImportStub(exporter) };
     let b_tree_map = BTreeMap::create_native_class().1;
-    register_var!(b_tree_map);
+    let vec_deque = VecDeque::create_native_class().1;
+    register_var!(b_tree_map, vec_deque);
     unsafe { GLOBAL_REF_COUNT_AT_INIT = TVPPluginGlobalRefCount };
     0
 }
@@ -289,7 +454,7 @@ unsafe extern "system-unwind" fn v2_unlink() -> i32 {
         log!("[collections]Can not unlink plugin");
         return TJS_E_FAIL;
     }
-    unregister_var!(b_tree_map);
+    unregister_var!(b_tree_map, vec_deque);
     unsafe { TVPUninitImportStub() };
     0
 }

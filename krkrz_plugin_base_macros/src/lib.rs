@@ -1890,9 +1890,13 @@ fn gen_dispatch_tjs2_class(
     }
 
     // Object prop_get / prop_set entries.
+    let mut object_prop_fns = Vec::new();
     let mut object_prop_get_entries = Vec::new();
     let mut object_prop_set_entries = Vec::new();
-    for s in find_get_prop_func(&input.items, self_ty) {
+    for (idx, s) in find_get_prop_func(&input.items, self_ty)
+        .into_iter()
+        .enumerate()
+    {
         let attrs = FnTjsAttributes::parse(&s.attrs).unwrap();
         let mut bident = Ident::new(
             s.sig.ident.to_string().trim_start_matches("get_"),
@@ -1931,10 +1935,30 @@ fn gen_dispatch_tjs2_class(
                 _ => panic!("get_prop can only have self and #[tjs(this)] parameters"),
             })
             .collect();
-        object_prop_get_entries.push((
-            fnn.clone(),
-            quote! {
-                let re = match self.inner.as_mut() {
+        let get_fn_ident = Ident::new(&format!("__object_prop_get_fn_{}", idx), s.sig.ident.span());
+        let set_fn_ident = Ident::new(&format!("__object_prop_set_fn_{}", idx), s.sig.ident.span());
+        object_prop_fns.push(quote! {
+            fn #get_fn_ident(
+                result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+            ) -> #runtime_crate::tp_stub::tjs_error {
+                use #runtime_crate::{tp_stub::*, *};
+                if objthis.is_null() {
+                    return TJS_E_NATIVECLASSCRASH;
+                }
+                let mut _this: *mut iTJSNativeInstance = ::core::ptr::null_mut();
+                let hr = unsafe {
+                    (*objthis).native_instance_support(
+                        TJS_NIS_GETINSTANCE as u32,
+                        #classid_name,
+                        &mut _this,
+                    )
+                };
+                if TJS_FAILED(hr) || _this.is_null() {
+                    return TJS_E_NATIVECLASSCRASH;
+                }
+                let self_ = unsafe { &mut *(_this as *mut ObjectDispatch) };
+                let re = match self_.inner.as_mut() {
                     ::core::option::Option::Some(s) => s.#oident(#(#getter_args)*),
                     ::core::option::Option::None => {
                         throw_exception_message!("Data is invalidated.");
@@ -1944,9 +1968,9 @@ fn gen_dispatch_tjs2_class(
                 if !result.is_null() {
                     unsafe { (*result).assign(re); }
                 }
-                return TJS_S_OK;
-            },
-        ));
+                TJS_S_OK
+            }
+        });
         if let Some(setter_fn) = find_setter_for_getter(&input.items, &s.sig.ident.to_string()) {
             let value_arg = setter_fn
                 .sig
@@ -1980,7 +2004,7 @@ fn gen_dispatch_tjs2_class(
             };
             let setter_body = if setter_is_result {
                 quote! {
-                    let re = match self.inner.as_mut() {
+                    let re = match self_.inner.as_mut() {
                         ::core::option::Option::Some(s) => s.#soident(#(#setter_args)*),
                         ::core::option::Option::None => {
                             throw_exception_message!("Data is invalidated.");
@@ -1992,7 +2016,7 @@ fn gen_dispatch_tjs2_class(
                 }
             } else {
                 quote! {
-                    match self.inner.as_mut() {
+                    match self_.inner.as_mut() {
                         ::core::option::Option::Some(s) => { s.#soident(#(#setter_args)*); }
                         ::core::option::Option::None => {
                             throw_exception_message!("Data is invalidated.");
@@ -2000,9 +2024,27 @@ fn gen_dispatch_tjs2_class(
                     }
                 }
             };
-            object_prop_set_entries.push((
-                fnn,
-                quote! {
+            object_prop_fns.push(quote! {
+                fn #set_fn_ident(
+                    param: *const #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if objthis.is_null() {
+                        return TJS_E_NATIVECLASSCRASH;
+                    }
+                    let mut _this: *mut iTJSNativeInstance = ::core::ptr::null_mut();
+                    let hr = unsafe {
+                        (*objthis).native_instance_support(
+                            TJS_NIS_GETINSTANCE as u32,
+                            #classid_name,
+                            &mut _this,
+                        )
+                    };
+                    if TJS_FAILED(hr) || _this.is_null() {
+                        return TJS_E_NATIVECLASSCRASH;
+                    }
+                    let self_ = unsafe { &mut *(_this as *mut ObjectDispatch) };
                     if param.is_null() {
                         return TJS_E_BADPARAMCOUNT;
                     }
@@ -2014,17 +2056,42 @@ fn gen_dispatch_tjs2_class(
                         }
                     };
                     #setter_body
-                    return TJS_S_OK;
-                },
-            ));
+                    TJS_S_OK
+                }
+            });
         } else {
-            object_prop_set_entries.push((
-                fnn,
-                quote! {
-                    return TJS_E_ACCESSDENYED;
-                },
-            ));
+            object_prop_fns.push(quote! {
+                fn #set_fn_ident(
+                    _param: *const #runtime_crate::tp_stub::tTJSVariant,
+                    _objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    #runtime_crate::tp_stub::TJS_E_ACCESSDENYED
+                }
+            });
         }
+        object_prop_get_entries.push((
+            fnn.clone(),
+            quote! {
+                if (flag & (TJS_IGNOREPROP as tjs_uint32)) != 0 {
+                    if !result.is_null() {
+                        let prop = tTJSDispatch::new(PropertyDispatch(#get_fn_ident, #set_fn_ident));
+                        let v = tTJSVariant::from((prop, objthis));
+                        unsafe {
+                            (*result).copy_ref(&v);
+                            (*prop).release();
+                        }
+                    }
+                    return TJS_S_OK;
+                }
+                return #get_fn_ident(result, objthis);
+            },
+        ));
+        object_prop_set_entries.push((
+            fnn,
+            quote! {
+                return #set_fn_ident(param, objthis);
+            },
+        ));
     }
 
     // Class dispatch fallbacks.
@@ -2071,14 +2138,29 @@ fn gen_dispatch_tjs2_class(
         quote! { TJS_E_NOTIMPL }
     };
 
-    let class_prop_get_all_entries: Vec<_> = if no_prop_get_method {
-        static_member_get_entries
-    } else {
-        static_member_get_entries
-            .into_iter()
-            .chain(class_method_prop_get_entries)
-            .collect()
-    };
+    let class_prop_get_all_entries: Vec<_> = static_member_get_entries
+        .into_iter()
+        .chain(
+            class_method_prop_get_entries
+                .into_iter()
+                .map(|(name, body)| {
+                    if no_prop_get_method {
+                        (
+                            name,
+                            quote! {
+                                if (flag & (TJS_IGNOREPROP as tjs_uint32)) != 0 {
+                                    #body
+                                } else {
+                                    return #class_prop_get_fallback;
+                                }
+                            },
+                        )
+                    } else {
+                        (name, body)
+                    }
+                }),
+        )
+        .collect();
     let class_func_lookup = gen_member_lookup(
         "CLASS_FUNC_MAP",
         &class_func_entries,
@@ -2263,14 +2345,29 @@ fn gen_dispatch_tjs2_class(
         }
     };
 
-    let object_prop_get_all_entries: Vec<_> = if no_prop_get_method {
-        object_prop_get_entries
-    } else {
-        object_prop_get_entries
-            .into_iter()
-            .chain(object_method_prop_get_entries)
-            .collect()
-    };
+    let object_prop_get_all_entries: Vec<_> = object_prop_get_entries
+        .into_iter()
+        .chain(
+            object_method_prop_get_entries
+                .into_iter()
+                .map(|(name, body)| {
+                    if no_prop_get_method {
+                        (
+                            name,
+                            quote! {
+                                if (flag & (TJS_IGNOREPROP as tjs_uint32)) != 0 {
+                                    #body
+                                } else {
+                                    return #object_prop_get_fallback;
+                                }
+                            },
+                        )
+                    } else {
+                        (name, body)
+                    }
+                }),
+        )
+        .collect();
     let object_func_lookup = gen_member_lookup(
         "OBJECT_FUNC_MAP",
         &object_func_entries,
@@ -2289,35 +2386,112 @@ fn gen_dispatch_tjs2_class(
 
     let object_extra_methods = gen_extra_dispatch_methods(self_ty, object_dispatch_fns, true);
 
-    let method_dispatch_def = if no_prop_get_method {
+    let method_dispatch_def = quote! {
+        struct MethodDispatch(
+            fn(
+                result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                numparams: #runtime_crate::tp_stub::tjs_int,
+                param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+            ) -> #runtime_crate::tp_stub::tjs_error,
+        );
+
+        impl #runtime_crate::tp_stub::TJSDispatch for MethodDispatch {
+            fn func_call(
+                &mut self,
+                _flag: #runtime_crate::tp_stub::tjs_uint32,
+                membername: *const #runtime_crate::tp_stub::tjs_char,
+                _hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                numparams: #runtime_crate::tp_stub::tjs_int,
+                param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+            ) -> #runtime_crate::tp_stub::tjs_error {
+                use #runtime_crate::tp_stub::TJS_E_MEMBERNOTFOUND;
+                if !membername.is_null() {
+                    return TJS_E_MEMBERNOTFOUND;
+                }
+                (self.0)(result, numparams, param, objthis)
+            }
+
+            fn is_instance_of(
+                &mut self,
+                _flag: #runtime_crate::tp_stub::tjs_uint32,
+                membername: *const #runtime_crate::tp_stub::tjs_char,
+                _hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                classname: *const #runtime_crate::tp_stub::tjs_char,
+                _objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+            ) -> #runtime_crate::tp_stub::tjs_error {
+                #runtime_crate::function_is_instance_of(membername, classname)
+            }
+
+            fn class_instance_info(
+                &mut self,
+                flag: #runtime_crate::tp_stub::tjs_uint32,
+                num: #runtime_crate::tp_stub::tjs_uint,
+                value: *mut #runtime_crate::tp_stub::tTJSVariant,
+            ) -> #runtime_crate::tp_stub::tjs_error {
+                #runtime_crate::function_class_instance_info(flag, num, value)
+            }
+        }
+    };
+
+    let property_dispatch_def = if object_prop_fns.is_empty() {
         quote!()
     } else {
         quote! {
-            struct MethodDispatch(
+            struct PropertyDispatch(
                 fn(
                     result: *mut #runtime_crate::tp_stub::tTJSVariant,
-                    numparams: #runtime_crate::tp_stub::tjs_int,
-                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error,
+                fn(
+                    param: *const #runtime_crate::tp_stub::tTJSVariant,
                     objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
                 ) -> #runtime_crate::tp_stub::tjs_error,
             );
 
-            impl #runtime_crate::tp_stub::TJSDispatch for MethodDispatch {
-                fn func_call(
+            impl #runtime_crate::tp_stub::TJSDispatch for PropertyDispatch {
+                fn prop_get(
                     &mut self,
                     _flag: #runtime_crate::tp_stub::tjs_uint32,
                     membername: *const #runtime_crate::tp_stub::tjs_char,
                     _hint: *mut #runtime_crate::tp_stub::tjs_uint32,
                     result: *mut #runtime_crate::tp_stub::tTJSVariant,
-                    numparams: #runtime_crate::tp_stub::tjs_int,
-                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
                     objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
                 ) -> #runtime_crate::tp_stub::tjs_error {
-                    use #runtime_crate::tp_stub::TJS_E_MEMBERNOTFOUND;
+                    use #runtime_crate::tp_stub::{TJS_E_FAIL, TJS_E_MEMBERNOTFOUND, TJS_E_NATIVECLASSCRASH};
                     if !membername.is_null() {
                         return TJS_E_MEMBERNOTFOUND;
                     }
-                    (self.0)(result, numparams, param, objthis)
+                    if objthis.is_null() {
+                        return TJS_E_NATIVECLASSCRASH;
+                    }
+                    if result.is_null() {
+                        return TJS_E_FAIL;
+                    }
+                    (self.0)(result, objthis)
+                }
+
+                fn prop_set(
+                    &mut self,
+                    _flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    _hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    param: *const #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::tp_stub::{TJS_E_FAIL, TJS_E_MEMBERNOTFOUND, TJS_E_NATIVECLASSCRASH};
+                    if !membername.is_null() {
+                        return TJS_E_MEMBERNOTFOUND;
+                    }
+                    if objthis.is_null() {
+                        return TJS_E_NATIVECLASSCRASH;
+                    }
+                    if param.is_null() {
+                        return TJS_E_FAIL;
+                    }
+                    (self.1)(param, objthis)
                 }
 
                 fn is_instance_of(
@@ -2328,7 +2502,7 @@ fn gen_dispatch_tjs2_class(
                     classname: *const #runtime_crate::tp_stub::tjs_char,
                     _objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
                 ) -> #runtime_crate::tp_stub::tjs_error {
-                    #runtime_crate::function_is_instance_of(membername, classname)
+                    #runtime_crate::property_is_instance_of(membername, classname)
                 }
 
                 fn class_instance_info(
@@ -2337,7 +2511,7 @@ fn gen_dispatch_tjs2_class(
                     num: #runtime_crate::tp_stub::tjs_uint,
                     value: *mut #runtime_crate::tp_stub::tTJSVariant,
                 ) -> #runtime_crate::tp_stub::tjs_error {
-                    #runtime_crate::function_class_instance_info(flag, num, value)
+                    #runtime_crate::property_class_instance_info(flag, num, value)
                 }
             }
         }
@@ -2348,9 +2522,11 @@ fn gen_dispatch_tjs2_class(
         static mut #classid_name: i32 = -1;
         const _: () = {
             #method_dispatch_def
+            #property_dispatch_def
 
             #(#class_method_fns)*
             #(#object_method_fns)*
+            #(#object_prop_fns)*
 
             struct ObjectDispatch {
                 inner: ::core::option::Option<::std::boxed::Box<#self_ty>>,
@@ -2698,8 +2874,9 @@ fn gen_dispatch_tjs2_class(
 ///   helpers. Member lookups use `match` on `&[u16]` with [`tjs_ws!`] for small member sets and
 ///   a `HashMap` once the count reaches the threshold.
 /// - `no_prop_get_method` (requires `#[tjs(dispatch)]`) disables returning method function objects
-///   from `prop_get` on both the class and instance dispatch objects. Useful for map-like objects
-///   where `obj.name` should fall through to `#[tjs(object_dispatch)] prop_get`.
+///   from normal `prop_get` on both the class and instance dispatch objects (while still returning
+///   them when `TJS_IGNOREPROP` is set, e.g. `&obj.method`). Useful for map-like objects where
+///   `obj.name` should fall through to `#[tjs(object_dispatch)] prop_get`.
 ///
 /// # Constructors
 ///

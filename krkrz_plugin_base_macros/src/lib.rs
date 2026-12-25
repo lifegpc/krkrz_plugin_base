@@ -386,6 +386,8 @@ pub fn unregister_var(input: TokenStream) -> TokenStream {
 struct GlobalTjsAttributes {
     class_name: Option<LitStr>,
     new: Option<LitStr>,
+    dispatch: bool,
+    no_prop_get_method: bool,
 }
 
 impl GlobalTjsAttributes {
@@ -403,6 +405,12 @@ impl GlobalTjsAttributes {
                         let value = meta.value()?;
                         let s: LitStr = value.parse()?;
                         data.new = Some(s);
+                        Ok(())
+                    } else if meta.path.is_ident("dispatch") {
+                        data.dispatch = true;
+                        Ok(())
+                    } else if meta.path.is_ident("no_prop_get_method") {
+                        data.no_prop_get_method = true;
                         Ok(())
                     } else {
                         Err(meta.error("unsupported tjs attribute for impl block"))
@@ -426,6 +434,8 @@ struct FnTjsAttributes {
     method: bool,
     return_this: bool,
     serde: bool,
+    class_dispatch: Option<Option<LitStr>>,
+    object_dispatch: Option<Option<LitStr>>,
 }
 
 impl FnTjsAttributes {
@@ -464,6 +474,24 @@ impl FnTjsAttributes {
                         Ok(())
                     } else if meta.path.is_ident("method") {
                         data.method = true;
+                        Ok(())
+                    } else if meta.path.is_ident("class_dispatch") {
+                        let target = if meta.input.peek(Eq) {
+                            let s: LitStr = meta.value()?.parse()?;
+                            Some(s)
+                        } else {
+                            None
+                        };
+                        data.class_dispatch = Some(target);
+                        Ok(())
+                    } else if meta.path.is_ident("object_dispatch") {
+                        let target = if meta.input.peek(Eq) {
+                            let s: LitStr = meta.value()?.parse()?;
+                            Some(s)
+                        } else {
+                            None
+                        };
+                        data.object_dispatch = Some(target);
                         Ok(())
                     } else if meta.path.is_ident("serde") {
                         if !cfg!(feature = "serde") {
@@ -706,7 +734,13 @@ fn find_constructor<'a>(items: &'a [ImplItem], self_ty: &syn::Type) -> Option<&'
         match item {
             ImplItem::Fn(f) => {
                 let attr = FnTjsAttributes::parse(&f.attrs).unwrap();
-                if attr.skip || attr.static_member || attr.get_prop || attr.method {
+                if attr.skip
+                    || attr.static_member
+                    || attr.get_prop
+                    || attr.method
+                    || attr.class_dispatch.is_some()
+                    || attr.object_dispatch.is_some()
+                {
                     continue;
                 }
                 if attr.constructor {
@@ -750,7 +784,13 @@ fn find_constructors<'a>(
                     continue;
                 }
                 let attr = FnTjsAttributes::parse(&f.attrs).unwrap();
-                if attr.skip || attr.static_member || attr.get_prop || attr.method {
+                if attr.skip
+                    || attr.static_member
+                    || attr.get_prop
+                    || attr.method
+                    || attr.class_dispatch.is_some()
+                    || attr.object_dispatch.is_some()
+                {
                     continue;
                 }
                 if f.sig
@@ -911,7 +951,13 @@ fn find_get_prop_func<'a>(items: &'a [ImplItem], self_ty: &syn::Type) -> Vec<&'a
         match item {
             ImplItem::Fn(f) => {
                 let attr = FnTjsAttributes::parse(&f.attrs).unwrap();
-                if attr.skip || attr.static_member || attr.constructor || attr.method {
+                if attr.skip
+                    || attr.static_member
+                    || attr.constructor
+                    || attr.method
+                    || attr.class_dispatch.is_some()
+                    || attr.object_dispatch.is_some()
+                {
                     continue;
                 }
                 if attr.get_prop {
@@ -952,7 +998,13 @@ fn find_setter_for_getter<'a>(items: &'a [ImplItem], getter_name: &str) -> Optio
         match item {
             ImplItem::Fn(f) => {
                 let attr = FnTjsAttributes::parse(&f.attrs).unwrap();
-                if attr.skip || attr.static_member || attr.constructor || attr.method {
+                if attr.skip
+                    || attr.static_member
+                    || attr.constructor
+                    || attr.method
+                    || attr.class_dispatch.is_some()
+                    || attr.object_dispatch.is_some()
+                {
                     continue;
                 }
                 if f.sig.ident == setter_name {
@@ -980,6 +1032,8 @@ fn find_methods<'a>(items: &'a [ImplItem], self_ty: &syn::Type) -> Vec<&'a ImplI
                     || attr.static_method
                     || attr.constructor
                     || attr.get_prop
+                    || attr.class_dispatch.is_some()
+                    || attr.object_dispatch.is_some()
                 {
                     continue;
                 }
@@ -1030,6 +1084,1597 @@ fn find_methods<'a>(items: &'a [ImplItem], self_ty: &syn::Type) -> Vec<&'a ImplI
     data
 }
 
+const DISPATCH_HASHMAP_THRESHOLD: usize = 8;
+
+const VALID_DISPATCH_METHODS: &[&str] = &[
+    "before_destruction",
+    "func_call",
+    "func_call_by_num",
+    "prop_get",
+    "prop_get_by_num",
+    "prop_set",
+    "prop_set_by_num",
+    "get_count",
+    "get_count_by_num",
+    "prop_set_by_vs",
+    "enum_members",
+    "delete_member",
+    "delete_member_by_num",
+    "invalidate",
+    "invalidate_by_num",
+    "is_valid",
+    "is_valid_by_num",
+    "create_new",
+    "create_new_by_num",
+    "is_instance_of",
+    "is_instance_of_by_num",
+    "operation",
+    "operation_by_num",
+    "native_instance_support",
+    "class_instance_info",
+];
+
+fn collect_dispatch_fns<'a>(
+    items: &'a [ImplItem],
+    dispatch_enabled: bool,
+) -> syn::Result<(
+    std::collections::HashMap<String, &'a ImplItemFn>,
+    std::collections::HashMap<String, &'a ImplItemFn>,
+)> {
+    let mut class_fns = std::collections::HashMap::new();
+    let mut object_fns = std::collections::HashMap::new();
+    for item in items {
+        if let ImplItem::Fn(f) = item {
+            let attr = FnTjsAttributes::parse(&f.attrs)?;
+            if attr.class_dispatch.is_none() && attr.object_dispatch.is_none() {
+                continue;
+            }
+            if !dispatch_enabled {
+                return Err(Error::new(
+                    f.sig.ident.span(),
+                    "`#[tjs(class_dispatch)]` and `#[tjs(object_dispatch)]` require `#[tjs(dispatch)]` on the impl block",
+                ));
+            }
+            if attr.class_dispatch.is_some() && attr.object_dispatch.is_some() {
+                return Err(Error::new(
+                    f.sig.ident.span(),
+                    "a function cannot be marked both `class_dispatch` and `object_dispatch`",
+                ));
+            }
+            let (is_class, target_name) = if let Some(target) = attr.class_dispatch {
+                let name = target
+                    .map(|lit| lit.value())
+                    .unwrap_or_else(|| f.sig.ident.to_string());
+                (true, name)
+            } else {
+                let target = attr.object_dispatch.unwrap();
+                let name = target
+                    .map(|lit| lit.value())
+                    .unwrap_or_else(|| f.sig.ident.to_string());
+                (false, name)
+            };
+            if !VALID_DISPATCH_METHODS.contains(&target_name.as_str()) {
+                return Err(Error::new(
+                    f.sig.ident.span(),
+                    format!("`{}` is not a valid `TJSDispatch` method name", target_name),
+                ));
+            }
+            if is_class {
+                if class_fns.insert(target_name.clone(), f).is_some() {
+                    return Err(Error::new(
+                        f.sig.ident.span(),
+                        format!("duplicate `#[tjs(class_dispatch)]` for `{}`", target_name),
+                    ));
+                }
+            } else if object_fns.insert(target_name.clone(), f).is_some() {
+                return Err(Error::new(
+                    f.sig.ident.span(),
+                    format!("duplicate `#[tjs(object_dispatch)]` for `{}`", target_name),
+                ));
+            }
+        }
+    }
+    Ok((class_fns, object_fns))
+}
+
+fn gen_member_lookup(
+    map_ident: &str,
+    entries: &[(LitStr, proc_macro2::TokenStream)],
+    fallback: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    if entries.is_empty() {
+        return fallback;
+    }
+    if entries.len() < DISPATCH_HASHMAP_THRESHOLD {
+        let arms = entries.iter().map(|(name, body)| {
+            quote! {
+                tjs_ws!(#name) => { #body }
+            }
+        });
+        quote! {
+            match member_slice {
+                #(#arms)*
+                _ => { #fallback }
+            }
+        }
+    } else {
+        let map_ident = Ident::new(map_ident, Span::call_site());
+        let inserts = entries.iter().enumerate().map(|(idx, (name, _))| {
+            quote! {
+                m.insert(tjs_ws!(#name) as &'static [u16], #idx);
+            }
+        });
+        let arms = entries.iter().enumerate().map(|(idx, (_, body))| {
+            quote! {
+                ::core::option::Option::Some(#idx) => { #body }
+            }
+        });
+        quote! {
+            static #map_ident: ::std::sync::LazyLock<::std::collections::HashMap<&'static [u16], usize>> =
+                ::std::sync::LazyLock::new(|| {
+                    let mut m = ::std::collections::HashMap::new();
+                    #(#inserts)*
+                    m
+                });
+            match #map_ident.get(member_slice).copied() {
+                #(#arms)*
+                _ => { #fallback }
+            }
+        }
+    }
+}
+
+fn gen_class_dispatch_call(
+    self_ty: &syn::Type,
+    f: &ImplItemFn,
+    args: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let ident = &f.sig.ident;
+    quote! { #self_ty::#ident(#args) }
+}
+
+fn gen_object_dispatch_call(
+    self_ty: &syn::Type,
+    f: &ImplItemFn,
+    args: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let ident = &f.sig.ident;
+    let has_receiver = f
+        .sig
+        .inputs
+        .first()
+        .is_some_and(|arg| matches!(arg, FnArg::Receiver(_)));
+    if has_receiver {
+        quote! {
+            match self.inner.as_mut() {
+                ::core::option::Option::Some(s) => s.#ident(#args),
+                ::core::option::Option::None => TJS_E_INVALIDOBJECT,
+            }
+        }
+    } else {
+        quote! { #self_ty::#ident(#args) }
+    }
+}
+
+fn gen_extra_dispatch_methods(
+    self_ty: &syn::Type,
+    fns: &std::collections::HashMap<String, &ImplItemFn>,
+    is_object: bool,
+) -> Vec<proc_macro2::TokenStream> {
+    let handled_elsewhere = [
+        "before_destruction",
+        "func_call",
+        "prop_get",
+        "prop_set",
+        "is_instance_of",
+        "class_instance_info",
+        "create_new",
+        "invalidate",
+        "is_valid",
+        "native_instance_support",
+    ];
+    let mut out = Vec::new();
+    let call_for = |f: &ImplItemFn, args: proc_macro2::TokenStream| {
+        if is_object {
+            gen_object_dispatch_call(self_ty, f, args)
+        } else {
+            gen_class_dispatch_call(self_ty, f, args)
+        }
+    };
+    for (name, f) in fns {
+        if handled_elsewhere.contains(&name.as_str()) {
+            continue;
+        }
+        // Only object dispatch handles invalidate/is_valid/native_instance_support specially,
+        // and only class dispatch handles create_new specially.
+        match name.as_str() {
+            "func_call_by_num" => {
+                let body = call_for(f, quote!(flag, num, result, numparams, param, objthis));
+                out.push(quote! {
+                    fn func_call_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        result: *mut tTJSVariant,
+                        numparams: tjs_int,
+                        param: *mut *mut tTJSVariant,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "prop_get_by_num" => {
+                let body = call_for(f, quote!(flag, num, result, objthis));
+                out.push(quote! {
+                    fn prop_get_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        result: *mut tTJSVariant,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "prop_set_by_num" => {
+                let body = call_for(f, quote!(flag, num, param, objthis));
+                out.push(quote! {
+                    fn prop_set_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        param: *const tTJSVariant,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "get_count" => {
+                let body = call_for(f, quote!(result, membername, hint, objthis));
+                out.push(quote! {
+                    fn get_count(
+                        &mut self,
+                        result: *mut tjs_int,
+                        membername: *const tjs_char,
+                        hint: *mut tjs_uint32,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "get_count_by_num" => {
+                let body = call_for(f, quote!(result, num, objthis));
+                out.push(quote! {
+                    fn get_count_by_num(
+                        &mut self,
+                        result: *mut tjs_int,
+                        num: tjs_int,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "prop_set_by_vs" => {
+                let body = call_for(f, quote!(flag, membername, param, objthis));
+                out.push(quote! {
+                    fn prop_set_by_vs(
+                        &mut self,
+                        flag: tjs_uint32,
+                        membername: *mut tTJSVariantString,
+                        param: *const tTJSVariant,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "enum_members" => {
+                let body = call_for(f, quote!(flag, callback, objthis));
+                out.push(quote! {
+                    fn enum_members(
+                        &mut self,
+                        flag: tjs_uint32,
+                        callback: *mut tTJSVariantClosure,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "delete_member" => {
+                let body = call_for(f, quote!(flag, membername, hint, objthis));
+                out.push(quote! {
+                    fn delete_member(
+                        &mut self,
+                        flag: tjs_uint32,
+                        membername: *const tjs_char,
+                        hint: *mut tjs_uint32,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "delete_member_by_num" => {
+                let body = call_for(f, quote!(flag, num, objthis));
+                out.push(quote! {
+                    fn delete_member_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "invalidate_by_num" => {
+                let body = call_for(f, quote!(flag, num, objthis));
+                out.push(quote! {
+                    fn invalidate_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "is_valid_by_num" => {
+                let body = call_for(f, quote!(flag, num, objthis));
+                out.push(quote! {
+                    fn is_valid_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "create_new_by_num" => {
+                let body = call_for(f, quote!(flag, num, result, numparams, param, objthis));
+                out.push(quote! {
+                    fn create_new_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        result: *mut *mut iTJSDispatch2,
+                        numparams: tjs_int,
+                        param: *mut *mut tTJSVariant,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "is_instance_of_by_num" => {
+                let body = call_for(f, quote!(flag, num, classname, objthis));
+                out.push(quote! {
+                    fn is_instance_of_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        classname: *const tjs_char,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "operation" => {
+                let body = call_for(f, quote!(flag, membername, hint, result, param, objthis));
+                out.push(quote! {
+                    fn operation(
+                        &mut self,
+                        flag: tjs_uint32,
+                        membername: *const tjs_char,
+                        hint: *mut tjs_uint32,
+                        result: *mut tTJSVariant,
+                        param: *const tTJSVariant,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            "operation_by_num" => {
+                let body = call_for(f, quote!(flag, num, result, param, objthis));
+                out.push(quote! {
+                    fn operation_by_num(
+                        &mut self,
+                        flag: tjs_uint32,
+                        num: tjs_int,
+                        result: *mut tTJSVariant,
+                        param: *const tTJSVariant,
+                        objthis: *mut iTJSDispatch2,
+                    ) -> tjs_error { #body }
+                });
+            }
+            _ => {}
+        }
+    }
+    // Cross-side methods that have default handling on one side and simple forwarding on the other:
+    if is_object {
+        if let Some(f) = fns.get("create_new") {
+            let body = call_for(
+                f,
+                quote!(flag, membername, hint, result, numparams, param, objthis),
+            );
+            out.push(quote! {
+                fn create_new(
+                    &mut self,
+                    flag: tjs_uint32,
+                    membername: *const tjs_char,
+                    hint: *mut tjs_uint32,
+                    result: *mut *mut iTJSDispatch2,
+                    numparams: tjs_int,
+                    param: *mut *mut tTJSVariant,
+                    objthis: *mut iTJSDispatch2,
+                ) -> tjs_error { #body }
+            });
+        }
+    } else {
+        if let Some(f) = fns.get("invalidate") {
+            let body = call_for(f, quote!(flag, membername, hint, objthis));
+            out.push(quote! {
+                fn invalidate(
+                    &mut self,
+                    flag: tjs_uint32,
+                    membername: *const tjs_char,
+                    hint: *mut tjs_uint32,
+                    objthis: *mut iTJSDispatch2,
+                ) -> tjs_error { #body }
+            });
+        }
+        if let Some(f) = fns.get("is_valid") {
+            let body = call_for(f, quote!(flag, membername, hint, objthis));
+            out.push(quote! {
+                fn is_valid(
+                    &mut self,
+                    flag: tjs_uint32,
+                    membername: *const tjs_char,
+                    hint: *mut tjs_uint32,
+                    objthis: *mut iTJSDispatch2,
+                ) -> tjs_error { #body }
+            });
+        }
+        if let Some(f) = fns.get("native_instance_support") {
+            let body = call_for(f, quote!(flag, classid, pointer));
+            out.push(quote! {
+                fn native_instance_support(
+                    &mut self,
+                    flag: tjs_uint32,
+                    classid: tjs_int32,
+                    pointer: *mut *mut iTJSNativeInstance,
+                ) -> tjs_error { #body }
+            });
+        }
+        if let Some(f) = fns.get("before_destruction") {
+            let ident = &f.sig.ident;
+            out.push(quote! {
+                fn before_destruction(&mut self) { #self_ty::#ident(); }
+            });
+        }
+    }
+    out
+}
+
+fn gen_dispatch_tjs2_class(
+    input: &ItemImpl,
+    emitted_input: &ItemImpl,
+    runtime_crate: &proc_macro2::TokenStream,
+    class_name: &LitStr,
+    classid_name: &Ident,
+    no_prop_get_method: bool,
+    class_dispatch_fns: &std::collections::HashMap<String, &ImplItemFn>,
+    object_dispatch_fns: &std::collections::HashMap<String, &ImplItemFn>,
+) -> proc_macro2::TokenStream {
+    let self_ty = &input.self_ty;
+    let constructor = find_constructor(&input.items, self_ty);
+    let main_ctor_body = constructor.map(|c| gen_constructor(c, self_ty));
+    let invalidate = input
+        .items
+        .iter()
+        .filter_map(|s| match s {
+            ImplItem::Fn(s) if s.sig.ident == "invalidate" => {
+                let attr = FnTjsAttributes::parse(&s.attrs).unwrap();
+                if attr.skip || attr.class_dispatch.is_some() || attr.object_dispatch.is_some() {
+                    return None;
+                }
+                Some(quote! { s.invalidate() })
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap_or_default();
+
+    // Class static members stored in ClassDispatch struct.
+    let mut static_member_fields = Vec::new();
+    let mut static_member_inits = Vec::new();
+    let mut static_member_get_entries = Vec::new();
+    let mut static_member_set_entries = Vec::new();
+    for (idx, item) in input.items.iter().enumerate() {
+        if let ImplItem::Fn(s) = item {
+            let attrs = FnTjsAttributes::parse(&s.attrs).unwrap();
+            if !attrs.static_member
+                || attrs.class_dispatch.is_some()
+                || attrs.object_dispatch.is_some()
+            {
+                continue;
+            }
+            let ident = &s.sig.ident;
+            let mut fnn = LitStr::new(&ident.to_string(), ident.span());
+            if let Some(n) = attrs.rename {
+                fnn = n;
+            } else if let Some(case) = attrs.case {
+                fnn = LitStr::new(&fnn.value().to_case(case), fnn.span());
+            }
+            let field = Ident::new(&format!("static_member_{}", idx), ident.span());
+            static_member_fields.push(quote! { #field: #runtime_crate::tp_stub::tTJSVariant, });
+            static_member_inits.push(quote! { #field: #self_ty::#ident(), });
+            static_member_get_entries.push((
+                fnn.clone(),
+                quote! {
+                    if !result.is_null() {
+                        unsafe { (*result).copy_ref(&self.#field); }
+                    }
+                    return TJS_S_OK;
+                },
+            ));
+            static_member_set_entries.push((
+                fnn,
+                quote! {
+                    if !param.is_null() {
+                        self.#field.copy_ref(unsafe { &*param });
+                    }
+                    return TJS_S_OK;
+                },
+            ));
+        }
+    }
+
+    // Class func_call entries: named constructors + static methods.
+    let mut class_func_entries = Vec::new();
+    let mut class_method_fns = Vec::new();
+    let mut class_method_prop_get_entries = Vec::new();
+    if let Some(main) = constructor {
+        for (idx, s) in find_constructors(&input.items, main, self_ty)
+            .into_iter()
+            .enumerate()
+        {
+            let attrs = FnTjsAttributes::parse(&s.attrs).unwrap();
+            let mut bident = s.sig.ident.clone();
+            if let Some(n) = attrs.rename {
+                bident = Ident::new(&n.value(), n.span());
+            } else if let Some(case) = attrs.case {
+                bident = Ident::new(&bident.to_string().to_case(case), bident.span());
+            }
+            let fnn = LitStr::new(&bident.to_string(), bident.span());
+            let fn_ident = Ident::new(&format!("__class_ctor_{}", idx), s.sig.ident.span());
+            let g = gen_constructor(s, self_ty);
+            let body = quote! {
+                let tjs_obj = objthis;
+                let inner = (|| -> ::core::result::Result<::std::boxed::Box<#self_ty>, i32> {
+                    #g
+                })();
+                match inner {
+                    ::core::result::Result::Ok(data) => {
+                        if !result.is_null() {
+                            let obj = tTJSDispatch::new(ObjectDispatch {
+                                inner: ::core::option::Option::Some(data),
+                            });
+                            unsafe {
+                                (*result).assign(obj);
+                                (*obj).release();
+                            }
+                        }
+                        TJS_S_OK
+                    }
+                    ::core::result::Result::Err(e) => e,
+                }
+            };
+            class_method_fns.push(quote! {
+                fn #fn_ident(
+                    result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                    numparams: #runtime_crate::tp_stub::tjs_int,
+                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    #body
+                }
+            });
+            class_func_entries.push((
+                fnn.clone(),
+                quote! {
+                    return #fn_ident(result, numparams, param, objthis);
+                },
+            ));
+            class_method_prop_get_entries.push((
+                fnn,
+                quote! {
+                    if !result.is_null() {
+                        let func = tTJSDispatch::new(MethodDispatch(#fn_ident));
+                        unsafe {
+                            (*result).assign(func);
+                            (*func).release();
+                        }
+                    }
+                    return TJS_S_OK;
+                },
+            ));
+        }
+    }
+    for (idx, item) in input.items.iter().enumerate() {
+        if let ImplItem::Fn(s) = item {
+            let attrs = FnTjsAttributes::parse(&s.attrs).unwrap();
+            let is_explicit = attrs.static_method;
+            let is_auto = !is_explicit
+                && !attrs.skip
+                && !attrs.static_member
+                && !attrs.constructor
+                && !attrs.get_prop
+                && !attrs.method
+                && !attrs.class_dispatch.is_some()
+                && !attrs.object_dispatch.is_some()
+                && !s
+                    .sig
+                    .inputs
+                    .iter()
+                    .any(|arg| matches!(arg, FnArg::Receiver(_)))
+                && !returns_self_or_result_self(&s.sig.output, self_ty);
+            if !is_explicit && !is_auto {
+                continue;
+            }
+            let mut bident = s.sig.ident.clone();
+            if let Some(n) = attrs.rename {
+                bident = Ident::new(&n.value(), n.span());
+            } else if let Some(case) = attrs.case {
+                bident = Ident::new(&bident.to_string().to_case(case), bident.span());
+            }
+            let fnn = LitStr::new(&bident.to_string(), bident.span());
+            let oident = &s.sig.ident;
+            let is_result = match &s.sig.output {
+                ReturnType::Default => false,
+                ReturnType::Type(_, ty) => is_result_type(ty),
+            };
+            let result_check = if is_result {
+                quote! {
+                    let re = match re {
+                        ::core::result::Result::Ok(re) => re,
+                        ::core::result::Result::Err(e) => {
+                            throw_exception_message!("Failed to call static method: {}", e);
+                        }
+                    };
+                }
+            } else {
+                quote!()
+            };
+            let typed_args = s.sig.inputs.iter().map(|arg| match arg {
+                FnArg::Typed(t) => t,
+                FnArg::Receiver(_) => panic!("static_method can not have a self argument."),
+            });
+            let (min_args, streams, args) = gen_fn_params(typed_args, attrs.serde);
+            let fn_ident = Ident::new(&format!("__class_static_fn_{}", idx), s.sig.ident.span());
+            class_method_fns.push(quote! {
+                fn #fn_ident(
+                    result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                    numparams: #runtime_crate::tp_stub::tjs_int,
+                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    let tjs_obj = objthis;
+                    if numparams < (#min_args as tjs_int) {
+                        return TJS_E_BADPARAMCOUNT;
+                    }
+                    if numparams > 0 && param.is_null() {
+                        throw_null_access();
+                    }
+                    #(#streams)*
+                    let re = #self_ty::#oident(#(#args)*);
+                    #result_check
+                    if !result.is_null() {
+                        unsafe { (*result).assign(re); }
+                    }
+                    TJS_S_OK
+                }
+            });
+            class_func_entries.push((
+                fnn.clone(),
+                quote! {
+                    return #fn_ident(result, numparams, param, objthis);
+                },
+            ));
+            class_method_prop_get_entries.push((
+                fnn,
+                quote! {
+                    if !result.is_null() {
+                        let func = tTJSDispatch::new(MethodDispatch(#fn_ident));
+                        unsafe {
+                            (*result).assign(func);
+                            (*func).release();
+                        }
+                    }
+                    return TJS_S_OK;
+                },
+            ));
+        }
+    }
+
+    // Object func_call entries: instance methods.
+    let mut object_func_entries = Vec::new();
+    let mut object_method_fns = Vec::new();
+    let mut object_method_prop_get_entries = Vec::new();
+    for (idx, s) in find_methods(&input.items, self_ty).into_iter().enumerate() {
+        let attrs = FnTjsAttributes::parse(&s.attrs).unwrap();
+        let mut bident = s.sig.ident.clone();
+        if let Some(n) = attrs.rename {
+            bident = Ident::new(&n.value(), n.span());
+        } else if let Some(case) = attrs.case {
+            bident = Ident::new(&bident.to_string().to_case(case), bident.span());
+        }
+        let fnn = LitStr::new(&bident.to_string(), bident.span());
+        let oident = &s.sig.ident;
+        let is_result = match &s.sig.output {
+            ReturnType::Default => false,
+            ReturnType::Type(_, ty) => is_result_type(ty),
+        };
+        let result_check = if is_result {
+            quote! {
+                let re = match re {
+                    ::core::result::Result::Ok(re) => re,
+                    ::core::result::Result::Err(e) => {
+                        throw_exception_message!("Failed to call method from object: {}", e);
+                    }
+                };
+            }
+        } else {
+            quote!()
+        };
+        let return_stream = if attrs.return_this {
+            quote! { (*result).assign(objthis); }
+        } else {
+            quote! { (*result).assign(re); }
+        };
+        let typed_args = s.sig.inputs.iter().skip(1).map(|arg| match arg {
+            FnArg::Receiver(_) => panic!("params can not have a self argument."),
+            FnArg::Typed(t) => t,
+        });
+        let (min_args, streams, args) = gen_fn_params(typed_args, attrs.serde);
+        let fn_ident = Ident::new(&format!("__object_method_fn_{}", idx), s.sig.ident.span());
+        object_method_fns.push(quote! {
+            fn #fn_ident(
+                result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                numparams: #runtime_crate::tp_stub::tjs_int,
+                param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+            ) -> #runtime_crate::tp_stub::tjs_error {
+                use #runtime_crate::{tp_stub::*, *};
+                if objthis.is_null() {
+                    return TJS_E_NATIVECLASSCRASH;
+                }
+                let mut _this: *mut iTJSNativeInstance = ::core::ptr::null_mut();
+                let hr = unsafe {
+                    (*objthis).native_instance_support(
+                        TJS_NIS_GETINSTANCE as u32,
+                        #classid_name,
+                        &mut _this,
+                    )
+                };
+                if TJS_FAILED(hr) || _this.is_null() {
+                    return TJS_E_NATIVECLASSCRASH;
+                }
+                let self_ = unsafe { &mut *(_this as *mut ObjectDispatch) };
+                let tjs_obj = objthis;
+                if numparams < (#min_args as tjs_int) {
+                    return TJS_E_BADPARAMCOUNT;
+                }
+                if numparams > 0 && param.is_null() {
+                    throw_null_access();
+                }
+                #(#streams)*
+                let re = match self_.inner.as_mut() {
+                    ::core::option::Option::Some(s) => s.#oident(#(#args)*),
+                    ::core::option::Option::None => {
+                        throw_exception_message!("Data is invalidated.");
+                    }
+                };
+                #result_check
+                if !result.is_null() {
+                    unsafe { #return_stream }
+                }
+                TJS_S_OK
+            }
+        });
+        object_func_entries.push((
+            fnn.clone(),
+            quote! {
+                return #fn_ident(result, numparams, param, objthis);
+            },
+        ));
+        object_method_prop_get_entries.push((
+            fnn,
+            quote! {
+                if !result.is_null() {
+                    let func = tTJSDispatch::new(MethodDispatch(#fn_ident));
+                    let v = tTJSVariant::from((func, objthis));
+                    unsafe {
+                        (*result).copy_ref(&v);
+                        (*func).release();
+                    }
+                }
+                return TJS_S_OK;
+            },
+        ));
+    }
+
+    // Object prop_get / prop_set entries.
+    let mut object_prop_get_entries = Vec::new();
+    let mut object_prop_set_entries = Vec::new();
+    for s in find_get_prop_func(&input.items, self_ty) {
+        let attrs = FnTjsAttributes::parse(&s.attrs).unwrap();
+        let mut bident = Ident::new(
+            s.sig.ident.to_string().trim_start_matches("get_"),
+            s.sig.ident.span(),
+        );
+        if let Some(n) = attrs.rename {
+            bident = Ident::new(&n.value(), n.span());
+        } else if let Some(case) = attrs.case {
+            bident = Ident::new(&bident.to_string().to_case(case), bident.span());
+        }
+        let fnn = LitStr::new(&bident.to_string(), bident.span());
+        let oident = &s.sig.ident;
+        let output_type = match &s.sig.output {
+            ReturnType::Default => panic!("get_prop mut return something."),
+            ReturnType::Type(_, ty) => ty,
+        };
+        let result_check = if is_result_type(output_type) {
+            quote! {
+                let re = match re {
+                    ::core::result::Result::Ok(re) => re,
+                    ::core::result::Result::Err(e) => {
+                        throw_exception_message!("Failed to get prop from object: {}", e);
+                    }
+                };
+            }
+        } else {
+            quote!()
+        };
+        let getter_args: Vec<_> = s
+            .sig
+            .inputs
+            .iter()
+            .skip(1)
+            .map(|arg| match arg {
+                FnArg::Typed(t) if arg_is_this(&t.attrs).unwrap() => quote!(objthis,),
+                _ => panic!("get_prop can only have self and #[tjs(this)] parameters"),
+            })
+            .collect();
+        object_prop_get_entries.push((
+            fnn.clone(),
+            quote! {
+                let re = match self.inner.as_mut() {
+                    ::core::option::Option::Some(s) => s.#oident(#(#getter_args)*),
+                    ::core::option::Option::None => {
+                        throw_exception_message!("Data is invalidated.");
+                    }
+                };
+                #result_check
+                if !result.is_null() {
+                    unsafe { (*result).assign(re); }
+                }
+                return TJS_S_OK;
+            },
+        ));
+        if let Some(setter_fn) = find_setter_for_getter(&input.items, &s.sig.ident.to_string()) {
+            let value_arg = setter_fn
+                .sig
+                .inputs
+                .iter()
+                .skip(1)
+                .find_map(|arg| match arg {
+                    FnArg::Typed(t) if !arg_is_this(&t.attrs).unwrap() => Some(t),
+                    _ => None,
+                })
+                .expect("Setter must have a value parameter");
+            let value_name = match value_arg.pat.as_ref() {
+                syn::Pat::Ident(idt) => idt.ident.clone(),
+                _ => panic!("Unsupported parameter pattern in setter"),
+            };
+            let setter_args: Vec<_> = setter_fn
+                .sig
+                .inputs
+                .iter()
+                .skip(1)
+                .map(|arg| match arg {
+                    FnArg::Typed(t) if arg_is_this(&t.attrs).unwrap() => quote!(objthis,),
+                    FnArg::Typed(_) => quote!(#value_name,),
+                    FnArg::Receiver(_) => panic!("Setter can not have multiple self arguments"),
+                })
+                .collect();
+            let soident = &setter_fn.sig.ident;
+            let setter_is_result = match &setter_fn.sig.output {
+                ReturnType::Default => false,
+                ReturnType::Type(_, ty) => is_result_type(ty),
+            };
+            let setter_body = if setter_is_result {
+                quote! {
+                    let re = match self.inner.as_mut() {
+                        ::core::option::Option::Some(s) => s.#soident(#(#setter_args)*),
+                        ::core::option::Option::None => {
+                            throw_exception_message!("Data is invalidated.");
+                        }
+                    };
+                    if let ::core::result::Result::Err(e) = re {
+                        throw_exception_message!("Failed to set prop on object: {}", e);
+                    }
+                }
+            } else {
+                quote! {
+                    match self.inner.as_mut() {
+                        ::core::option::Option::Some(s) => { s.#soident(#(#setter_args)*); }
+                        ::core::option::Option::None => {
+                            throw_exception_message!("Data is invalidated.");
+                        }
+                    }
+                }
+            };
+            object_prop_set_entries.push((
+                fnn,
+                quote! {
+                    if param.is_null() {
+                        return TJS_E_BADPARAMCOUNT;
+                    }
+                    let p = unsafe { &mut *(param as *mut tTJSVariant) };
+                    let #value_name = match TjsParam::to_param(p) {
+                        ::core::result::Result::Ok(t) => t,
+                        ::core::result::Result::Err(e) => {
+                            throw_exception_message!("Failed to convert param: {}", e);
+                        }
+                    };
+                    #setter_body
+                    return TJS_S_OK;
+                },
+            ));
+        } else {
+            object_prop_set_entries.push((
+                fnn,
+                quote! {
+                    return TJS_E_ACCESSDENYED;
+                },
+            ));
+        }
+    }
+
+    // Class dispatch fallbacks.
+    let class_func_fallback = if let Some(f) = class_dispatch_fns.get("func_call") {
+        gen_class_dispatch_call(
+            self_ty,
+            f,
+            quote!(flag, membername, hint, result, numparams, param, objthis),
+        )
+    } else {
+        quote! { if !membername.is_null() { TJS_E_MEMBERNOTFOUND } else { TJS_E_NOTIMPL } }
+    };
+    let class_prop_get_fallback = if let Some(f) = class_dispatch_fns.get("prop_get") {
+        gen_class_dispatch_call(self_ty, f, quote!(flag, membername, hint, result, objthis))
+    } else {
+        quote! { if !membername.is_null() { TJS_E_MEMBERNOTFOUND } else { TJS_E_NOTIMPL } }
+    };
+    let class_prop_set_fallback = if let Some(f) = class_dispatch_fns.get("prop_set") {
+        gen_class_dispatch_call(self_ty, f, quote!(flag, membername, hint, param, objthis))
+    } else {
+        quote! { if !membername.is_null() { TJS_E_MEMBERNOTFOUND } else { TJS_E_NOTIMPL } }
+    };
+    let class_create_new_fallback = if let Some(f) = class_dispatch_fns.get("create_new") {
+        gen_class_dispatch_call(
+            self_ty,
+            f,
+            quote!(flag, membername, hint, result, numparams, param, objthis),
+        )
+    } else {
+        quote! { if !membername.is_null() { TJS_E_MEMBERNOTFOUND } else { TJS_E_INVALIDPARAM } }
+    };
+    let class_is_instance_of_fallback = if let Some(f) = class_dispatch_fns.get("is_instance_of") {
+        gen_class_dispatch_call(
+            self_ty,
+            f,
+            quote!(flag, membername, hint, classname, objthis),
+        )
+    } else {
+        quote! { if !membername.is_null() { TJS_E_MEMBERNOTFOUND } else { TJS_S_FALSE } }
+    };
+    let class_cii_fallback = if let Some(f) = class_dispatch_fns.get("class_instance_info") {
+        gen_class_dispatch_call(self_ty, f, quote!(flag, num, value))
+    } else {
+        quote! { TJS_E_NOTIMPL }
+    };
+
+    let class_prop_get_all_entries: Vec<_> = if no_prop_get_method {
+        static_member_get_entries
+    } else {
+        static_member_get_entries
+            .into_iter()
+            .chain(class_method_prop_get_entries)
+            .collect()
+    };
+    let class_func_lookup = gen_member_lookup(
+        "CLASS_FUNC_MAP",
+        &class_func_entries,
+        class_func_fallback.clone(),
+    );
+    let class_prop_get_lookup = gen_member_lookup(
+        "CLASS_PROP_GET_MAP",
+        &class_prop_get_all_entries,
+        class_prop_get_fallback.clone(),
+    );
+    let class_prop_set_lookup = gen_member_lookup(
+        "CLASS_PROP_SET_MAP",
+        &static_member_set_entries,
+        class_prop_set_fallback.clone(),
+    );
+
+    let class_create_new_body = if let Some(ctor_body) = main_ctor_body {
+        quote! {
+            if membername.is_null() {
+                let tjs_obj = objthis;
+                let inner = (|| -> ::core::result::Result<::std::boxed::Box<#self_ty>, i32> {
+                    #ctor_body
+                })();
+                return match inner {
+                    ::core::result::Result::Ok(data) => {
+                        if !result.is_null() {
+                            unsafe {
+                                *result = tTJSDispatch::new(ObjectDispatch {
+                                    inner: ::core::option::Option::Some(data),
+                                });
+                            }
+                        }
+                        TJS_S_OK
+                    }
+                    ::core::result::Result::Err(e) => e,
+                };
+            }
+            #class_create_new_fallback
+        }
+    } else {
+        quote! { #class_create_new_fallback }
+    };
+
+    let class_extra_methods = gen_extra_dispatch_methods(self_ty, class_dispatch_fns, false);
+
+    // Object dispatch fallbacks.
+    let object_func_fallback = if let Some(f) = object_dispatch_fns.get("func_call") {
+        gen_object_dispatch_call(
+            self_ty,
+            f,
+            quote!(flag, membername, hint, result, numparams, param, objthis),
+        )
+    } else {
+        quote! {
+            if !membername.is_null() {
+                if member_slice == tjs_ws!("finalize") {
+                    TJS_S_OK
+                } else {
+                    TJS_E_MEMBERNOTFOUND
+                }
+            } else {
+                TJS_E_NOTIMPL
+            }
+        }
+    };
+    let object_func_null_fallback = if let Some(f) = object_dispatch_fns.get("func_call") {
+        gen_object_dispatch_call(
+            self_ty,
+            f,
+            quote!(flag, membername, hint, result, numparams, param, objthis),
+        )
+    } else {
+        quote! { TJS_E_NOTIMPL }
+    };
+    let object_prop_get_fallback = if let Some(f) = object_dispatch_fns.get("prop_get") {
+        gen_object_dispatch_call(self_ty, f, quote!(flag, membername, hint, result, objthis))
+    } else {
+        quote! { if !membername.is_null() { TJS_E_MEMBERNOTFOUND } else { TJS_E_NOTIMPL } }
+    };
+    let object_prop_set_fallback = if let Some(f) = object_dispatch_fns.get("prop_set") {
+        gen_object_dispatch_call(self_ty, f, quote!(flag, membername, hint, param, objthis))
+    } else {
+        quote! { if !membername.is_null() { TJS_E_MEMBERNOTFOUND } else { TJS_E_NOTIMPL } }
+    };
+    let object_is_instance_of_fallback = if let Some(f) = object_dispatch_fns.get("is_instance_of")
+    {
+        gen_object_dispatch_call(
+            self_ty,
+            f,
+            quote!(flag, membername, hint, classname, objthis),
+        )
+    } else {
+        quote! { if !membername.is_null() { TJS_E_MEMBERNOTFOUND } else { TJS_S_FALSE } }
+    };
+    let object_cii_fallback = if let Some(f) = object_dispatch_fns.get("class_instance_info") {
+        gen_object_dispatch_call(self_ty, f, quote!(flag, num, value))
+    } else {
+        quote! { TJS_E_NOTIMPL }
+    };
+    let object_nis_fallback = if let Some(f) = object_dispatch_fns.get("native_instance_support") {
+        gen_object_dispatch_call(self_ty, f, quote!(flag, classid, pointer))
+    } else {
+        quote! { TJS_E_NOTIMPL }
+    };
+    let object_is_valid_fallback = if let Some(f) = object_dispatch_fns.get("is_valid") {
+        gen_object_dispatch_call(self_ty, f, quote!(flag, membername, hint, objthis))
+    } else {
+        quote! { TJS_E_MEMBERNOTFOUND }
+    };
+    let object_before_destruction = if let Some(f) = object_dispatch_fns.get("before_destruction") {
+        let ident = &f.sig.ident;
+        let has_receiver = f
+            .sig
+            .inputs
+            .first()
+            .is_some_and(|arg| matches!(arg, FnArg::Receiver(_)));
+        let custom_call = if has_receiver {
+            quote! {
+                if let ::core::option::Option::Some(s) = self.inner.as_mut() {
+                    s.#ident();
+                }
+            }
+        } else {
+            quote! { #self_ty::#ident(); }
+        };
+        quote! {
+            fn before_destruction(&mut self) {
+                #custom_call
+                if let ::core::option::Option::Some(s) = self.inner.as_mut() {
+                    #invalidate
+                }
+                self.inner.take();
+            }
+        }
+    } else {
+        quote! {
+            fn before_destruction(&mut self) {
+                if let ::core::option::Option::Some(s) = self.inner.as_mut() {
+                    #invalidate
+                }
+                self.inner.take();
+            }
+        }
+    };
+    let object_invalidate = if let Some(f) = object_dispatch_fns.get("invalidate") {
+        let custom_call =
+            gen_object_dispatch_call(self_ty, f, quote!(flag, membername, hint, objthis));
+        quote! {
+            fn invalidate(
+                &mut self,
+                flag: tjs_uint32,
+                membername: *const tjs_char,
+                hint: *mut tjs_uint32,
+                objthis: *mut iTJSDispatch2,
+            ) -> tjs_error {
+                let hr = #custom_call;
+                if membername.is_null() {
+                    self.inner.take();
+                }
+                hr
+            }
+        }
+    } else {
+        quote! {
+            fn invalidate(
+                &mut self,
+                _flag: tjs_uint32,
+                membername: *const tjs_char,
+                _hint: *mut tjs_uint32,
+                _objthis: *mut iTJSDispatch2,
+            ) -> tjs_error {
+                if membername.is_null() {
+                    if let ::core::option::Option::Some(s) = self.inner.as_mut() {
+                        #invalidate
+                    }
+                    self.inner.take();
+                    TJS_S_OK
+                } else {
+                    TJS_E_MEMBERNOTFOUND
+                }
+            }
+        }
+    };
+
+    let object_prop_get_all_entries: Vec<_> = if no_prop_get_method {
+        object_prop_get_entries
+    } else {
+        object_prop_get_entries
+            .into_iter()
+            .chain(object_method_prop_get_entries)
+            .collect()
+    };
+    let object_func_lookup = gen_member_lookup(
+        "OBJECT_FUNC_MAP",
+        &object_func_entries,
+        object_func_fallback,
+    );
+    let object_prop_get_lookup = gen_member_lookup(
+        "OBJECT_PROP_GET_MAP",
+        &object_prop_get_all_entries,
+        object_prop_get_fallback.clone(),
+    );
+    let object_prop_set_lookup = gen_member_lookup(
+        "OBJECT_PROP_SET_MAP",
+        &object_prop_set_entries,
+        object_prop_set_fallback.clone(),
+    );
+
+    let object_extra_methods = gen_extra_dispatch_methods(self_ty, object_dispatch_fns, true);
+
+    let method_dispatch_def = if no_prop_get_method {
+        quote!()
+    } else {
+        quote! {
+            struct MethodDispatch(
+                fn(
+                    result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                    numparams: #runtime_crate::tp_stub::tjs_int,
+                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error,
+            );
+
+            impl #runtime_crate::tp_stub::TJSDispatch for MethodDispatch {
+                fn func_call(
+                    &mut self,
+                    _flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    _hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                    numparams: #runtime_crate::tp_stub::tjs_int,
+                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::tp_stub::TJS_E_MEMBERNOTFOUND;
+                    if !membername.is_null() {
+                        return TJS_E_MEMBERNOTFOUND;
+                    }
+                    (self.0)(result, numparams, param, objthis)
+                }
+
+                fn is_instance_of(
+                    &mut self,
+                    _flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    _hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    classname: *const #runtime_crate::tp_stub::tjs_char,
+                    _objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    #runtime_crate::function_is_instance_of(membername, classname)
+                }
+
+                fn class_instance_info(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    num: #runtime_crate::tp_stub::tjs_uint,
+                    value: *mut #runtime_crate::tp_stub::tTJSVariant,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    #runtime_crate::function_class_instance_info(flag, num, value)
+                }
+            }
+        }
+    };
+
+    quote! {
+        #emitted_input
+        static mut #classid_name: i32 = -1;
+        const _: () = {
+            #method_dispatch_def
+
+            #(#class_method_fns)*
+            #(#object_method_fns)*
+
+            struct ObjectDispatch {
+                inner: ::core::option::Option<::std::boxed::Box<#self_ty>>,
+            }
+
+            #[allow(unused_variables, unused_unsafe)]
+            impl #runtime_crate::tp_stub::TJSDispatch for ObjectDispatch {
+                #object_before_destruction
+
+                fn func_call(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                    numparams: #runtime_crate::tp_stub::tjs_int,
+                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() {
+                        return #object_func_null_fallback;
+                    }
+                    let member_slice = unsafe { c_wstr_to_slice(membername) };
+                    #object_func_lookup
+                }
+
+                fn prop_get(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() {
+                        return #object_prop_get_fallback;
+                    }
+                    let member_slice = unsafe { c_wstr_to_slice(membername) };
+                    #object_prop_get_lookup
+                }
+
+                fn prop_set(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    param: *const #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() {
+                        return #object_prop_set_fallback;
+                    }
+                    let member_slice = unsafe { c_wstr_to_slice(membername) };
+                    #object_prop_set_lookup
+                }
+
+                #object_invalidate
+
+                fn is_valid(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() {
+                        if self.inner.is_some() { TJS_S_TRUE } else { TJS_S_FALSE }
+                    } else {
+                        #object_is_valid_fallback
+                    }
+                }
+
+                fn is_instance_of(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    classname: *const #runtime_crate::tp_stub::tjs_char,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() && !classname.is_null() {
+                        if unsafe { c_wstr_to_slice(classname) } == tjs_ws!(#class_name) {
+                            return TJS_S_TRUE;
+                        }
+                    }
+                    #object_is_instance_of_fallback
+                }
+
+                fn class_instance_info(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    num: #runtime_crate::tp_stub::tjs_uint,
+                    value: *mut #runtime_crate::tp_stub::tTJSVariant,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if flag == TJS_CII_GET as tjs_uint32 && num == 0 {
+                        if let ::core::option::Option::Some(value) = unsafe { value.as_mut() } {
+                            value.assign(tjs_w!(#class_name));
+                            return TJS_S_OK;
+                        }
+                    }
+                    #object_cii_fallback
+                }
+
+                fn native_instance_support(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    classid: #runtime_crate::tp_stub::tjs_int32,
+                    pointer: *mut *mut #runtime_crate::tp_stub::iTJSNativeInstance,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if flag == TJS_NIS_GETINSTANCE as tjs_uint32 && classid == unsafe { #classid_name } {
+                        if !pointer.is_null() {
+                            unsafe { *pointer = self as *mut Self as *mut iTJSNativeInstance };
+                        }
+                        return TJS_S_OK;
+                    }
+                    #object_nis_fallback
+                }
+
+                #(#object_extra_methods)*
+            }
+
+            struct ClassDispatch {
+                #(#static_member_fields)*
+            }
+
+            #[allow(unused_variables, unused_unsafe)]
+            impl #runtime_crate::tp_stub::TJSDispatch for ClassDispatch {
+                fn create_new(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    result: *mut *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                    numparams: #runtime_crate::tp_stub::tjs_int,
+                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    #class_create_new_body
+                }
+
+                fn func_call(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                    numparams: #runtime_crate::tp_stub::tjs_int,
+                    param: *mut *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() {
+                        return #class_func_fallback;
+                    }
+                    let member_slice = unsafe { c_wstr_to_slice(membername) };
+                    #class_func_lookup
+                }
+
+                fn prop_get(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    result: *mut #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() {
+                        return #class_prop_get_fallback;
+                    }
+                    let member_slice = unsafe { c_wstr_to_slice(membername) };
+                    #class_prop_get_lookup
+                }
+
+                fn prop_set(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    param: *const #runtime_crate::tp_stub::tTJSVariant,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() {
+                        return #class_prop_set_fallback;
+                    }
+                    let member_slice = unsafe { c_wstr_to_slice(membername) };
+                    #class_prop_set_lookup
+                }
+
+                fn is_instance_of(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    membername: *const #runtime_crate::tp_stub::tjs_char,
+                    hint: *mut #runtime_crate::tp_stub::tjs_uint32,
+                    classname: *const #runtime_crate::tp_stub::tjs_char,
+                    objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if membername.is_null() && !classname.is_null() {
+                        let cls = unsafe { c_wstr_to_slice(classname) };
+                        if cls == tjs_ws!("Class") || cls == tjs_ws!(#class_name) {
+                            return TJS_S_TRUE;
+                        }
+                    }
+                    #class_is_instance_of_fallback
+                }
+
+                fn class_instance_info(
+                    &mut self,
+                    flag: #runtime_crate::tp_stub::tjs_uint32,
+                    num: #runtime_crate::tp_stub::tjs_uint,
+                    value: *mut #runtime_crate::tp_stub::tTJSVariant,
+                ) -> #runtime_crate::tp_stub::tjs_error {
+                    use #runtime_crate::{tp_stub::*, *};
+                    if flag == TJS_CII_GET as tjs_uint32 && num == 0 {
+                        if let ::core::option::Option::Some(value) = unsafe { value.as_mut() } {
+                            value.assign(tjs_w!("Class"));
+                            return TJS_S_OK;
+                        }
+                    }
+                    #class_cii_fallback
+                }
+
+                #(#class_extra_methods)*
+            }
+
+            impl #runtime_crate::Tjs2Class for #self_ty {
+                fn create_native_class() -> (i32, *mut #runtime_crate::tp_stub::iTJSDispatch2) {
+                    use #runtime_crate::{tp_stub::*, *};
+                    let classid = unsafe { TJSRegisterNativeClass(tjs_w!(#class_name)) };
+                    unsafe { #classid_name = classid };
+                    let classobj = tTJSDispatch::new(ClassDispatch {
+                        #(#static_member_inits)*
+                    });
+                    (classid, classobj)
+                }
+
+                fn create(obj: Self) -> *mut #runtime_crate::tp_stub::iTJSDispatch2 {
+                    use #runtime_crate::tp_stub::tTJSDispatch;
+                    tTJSDispatch::new(ObjectDispatch {
+                        inner: ::core::option::Option::Some(::std::boxed::Box::new(obj)),
+                    })
+                }
+
+                fn is_instance_of(obj: *mut #runtime_crate::tp_stub::iTJSDispatch2) -> bool {
+                    use #runtime_crate::tp_stub::*;
+                    if obj.is_null() {
+                        return false;
+                    }
+                    let classid = unsafe { #classid_name };
+                    if classid < 0 {
+                        return false;
+                    }
+                    let mut _this: *mut iTJSNativeInstance = ::core::ptr::null_mut();
+                    let hr = unsafe {
+                        (*obj).native_instance_support(
+                            TJS_NIS_GETINSTANCE as u32,
+                            classid,
+                            &mut _this,
+                        )
+                    };
+                    TJS_SUCCEEDED(hr) && !_this.is_null()
+                }
+
+                fn is_instance_of2(obj: &#runtime_crate::tp_stub::tTJSVariant) -> bool {
+                    if !obj.is_object() {
+                        return false;
+                    }
+                    Self::is_instance_of(obj.as_object_no_add_ref())
+                }
+
+                fn get_ref(
+                    obj: *mut #runtime_crate::tp_stub::iTJSDispatch2,
+                ) -> impl ::core::ops::Deref<Target = Self> + ::core::ops::DerefMut {
+                    use #runtime_crate::tp_stub::*;
+                    if obj.is_null() {
+                        panic!("iTJSDispatch2 pointer is null");
+                    }
+                    let classid = unsafe { #classid_name };
+                    if classid < 0 {
+                        panic!("Native class {} is not registered", #class_name);
+                    }
+                    let mut _this: *mut iTJSNativeInstance = ::core::ptr::null_mut();
+                    let hr = unsafe {
+                        (*obj).native_instance_support(
+                            TJS_NIS_GETINSTANCE as u32,
+                            classid,
+                            &mut _this,
+                        )
+                    };
+                    if TJS_FAILED(hr) || _this.is_null() {
+                        panic!("Object is not an instance of {}", #class_name);
+                    }
+                    let self_ = unsafe { &mut *(_this as *mut ObjectDispatch) };
+                    let inner = self_
+                        .inner
+                        .as_mut()
+                        .expect("Native instance is not initialized")
+                        .as_mut() as *mut #self_ty;
+                    unsafe { #runtime_crate::TjsClassRef::new(obj, inner) }
+                }
+
+                fn get_ref2(
+                    obj: &mut #runtime_crate::tp_stub::tTJSVariant,
+                ) -> impl ::core::ops::Deref<Target = Self> + ::core::ops::DerefMut {
+                    if !obj.is_object() {
+                        panic!("tTJSVariant is not an object");
+                    }
+                    Self::get_ref(obj.as_object_no_add_ref())
+                }
+            }
+        };
+    }
+}
+
 #[proc_macro_attribute]
 #[allow(non_snake_case)]
 /// Expose an inherent Rust implementation as a TJS native class.
@@ -1048,6 +2693,13 @@ fn find_methods<'a>(items: &'a [ImplItem], self_ty: &syn::Type) -> Vec<&'a ImplI
 /// - `class_name = "Name"` sets the native class name. The default is the Rust type name.
 /// - `new = "Expression"` sets the TJS expression used by named constructors. The default is
 ///   `class_name`; this can be a dotted expression such as `"Temporal.Instant"`.
+/// - `dispatch` implements the class and instance directly via
+///   [`krkrz_plugin_base::tp_stub::TJSDispatch`] instead of krkrz's `TJSNativeClass` registration
+///   helpers. Member lookups use `match` on `&[u16]` with [`tjs_ws!`] for small member sets and
+///   a `HashMap` once the count reaches the threshold.
+/// - `no_prop_get_method` (requires `#[tjs(dispatch)]`) disables returning method function objects
+///   from `prop_get` on both the class and instance dispatch objects. Useful for map-like objects
+///   where `obj.name` should fall through to `#[tjs(object_dispatch)] prop_get`.
 ///
 /// # Constructors
 ///
@@ -1095,6 +2747,15 @@ fn find_methods<'a>(items: &'a [ImplItem], self_ty: &syn::Type) -> Vec<&'a ImplI
 ///   crate's `serde` feature and may be placed on a function or on an individual parameter.
 /// - `this` on a function parameter passes the raw `tjs_obj` (`*mut iTJSDispatch2`)
 ///   instead of reading a TJS call argument.
+/// - `class_dispatch` (requires `#[tjs(dispatch)]`) routes a `TJSDispatch` method on the class
+///   dispatch object to this associated function. For methods with default generated handling
+///   (such as `prop_get`, `prop_set`, `func_call`, `create_new`, `is_instance_of`, and
+///   `class_instance_info`), it is called after the default handling does not match.
+/// - `object_dispatch` (requires `#[tjs(dispatch)]`) routes a `TJSDispatch` method on the
+///   instance dispatch object to this method. For methods with default generated handling
+///   (such as `prop_get`, `prop_set`, `func_call`, `invalidate`, `is_valid`, `is_instance_of`,
+///   `class_instance_info`, and `native_instance_support`), it is called after the default
+///   handling does not match.
 ///
 /// Parameters use [`krkrz_plugin_base::TjsParam`] conversion unless `serde` is enabled. A
 /// `Result<T, E>` returned from a constructor, method, property getter/setter, or static method is
@@ -1148,7 +2809,15 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
     if let Err(error) = validate_serde_attrs(&input) {
         return error.into_compile_error().into();
     }
-    let attrs = GlobalTjsAttributes::parse(&input.attrs).unwrap();
+    let attrs = match GlobalTjsAttributes::parse(&input.attrs) {
+        Ok(attrs) => attrs,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    let (class_dispatch_fns, object_dispatch_fns) =
+        match collect_dispatch_fns(&input.items, attrs.dispatch) {
+            Ok(fns) => fns,
+            Err(error) => return error.into_compile_error().into(),
+        };
     let class_name = attrs.class_name.clone().unwrap_or_else(|| {
         LitStr::new(
             &get_class_name(&input.self_ty).unwrap(),
@@ -1157,6 +2826,44 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
     });
     let new = attrs.new.clone().unwrap_or_else(|| class_name.clone());
     let self_ty = input.self_ty.clone();
+    let classid_name = Ident::new(
+        &format!(
+            "CID_{}",
+            ccase!(constant, &class_name.value()).replace('.', "_")
+        ),
+        class_name.span(),
+    );
+    if attrs.no_prop_get_method && !attrs.dispatch {
+        return Error::new(
+            input.self_ty.span(),
+            "`#[tjs(no_prop_get_method)]` requires `#[tjs(dispatch)]` on the impl block",
+        )
+        .into_compile_error()
+        .into();
+    }
+    if attrs.dispatch {
+        let mut emitted_input = input.clone();
+        for item in &mut emitted_input.items {
+            if let ImplItem::Fn(function) = item {
+                for arg in &mut function.sig.inputs {
+                    if let FnArg::Typed(arg) = arg {
+                        arg.attrs.retain(|attr| !attr.path().is_ident("tjs"));
+                    }
+                }
+            }
+        }
+        return gen_dispatch_tjs2_class(
+            &input,
+            &emitted_input,
+            &runtime_crate,
+            &class_name,
+            &classid_name,
+            attrs.no_prop_get_method,
+            &class_dispatch_fns,
+            &object_dispatch_fns,
+        )
+        .into();
+    }
     let constructor = find_constructor(&input.items, &self_ty);
     let mut main_constructor = if let Some(constructor) = constructor {
         gen_constructor(constructor, &self_ty)
@@ -1165,13 +2872,6 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
             Err(TJS_E_INVALIDPARAM)
         }
     };
-    let classid_name = Ident::new(
-        &format!(
-            "CID_{}",
-            ccase!(constant, &class_name.value()).replace('.', "_")
-        ),
-        class_name.span(),
-    );
     let classname_prefix = LitStr::new(
         &format!("pointer.{}:", class_name.value()),
         class_name.span(),
@@ -2142,6 +3842,22 @@ pub fn tjs_w(input: TokenStream) -> TokenStream {
             const _: &str = #literal;
             &[#(#streams)*] as *const u16
         }
+    };
+    stream.into()
+}
+
+#[proc_macro]
+/// Convert a string literal to &'static \[u16\]. This function will add 0 automatically.
+pub fn tjs_ws(input: TokenStream) -> TokenStream {
+    let s = parse_macro_input!(input as LitStr);
+    let literal = s.value();
+    let mut utf16 = literal.clone();
+    if !utf16.ends_with('\0') {
+        utf16.push('\0');
+    }
+    let streams: Vec<_> = utf16.encode_utf16().map(|s| quote!(#s,)).collect();
+    let stream = quote! {
+        &[#(#streams)*]
     };
     stream.into()
 }

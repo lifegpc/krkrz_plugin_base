@@ -2001,6 +2001,21 @@ impl tTJSVariant {
         unsafe { &mut *ptr(self) }
     }
 
+    /// Returns an owned reference-counted [`tTJSVariantClosureRef`] wrapper around this
+    /// variant's object closure.
+    ///
+    /// Calls `AsObjectClosure()` (incrementing the reference count of both `Object` and
+    /// `ObjThis`), and releases them automatically when the returned wrapper is dropped.
+    pub fn as_object_closure2(&mut self) -> tTJSVariantClosureRef {
+        let closure = self.as_object_closure();
+        tTJSVariantClosureRef(tTJSVariantClosure {
+            _base: tTJSVariantClosure_S {
+                Object: closure.Object,
+                ObjThis: closure.ObjThis,
+            },
+        })
+    }
+
     pub fn to_object(&mut self) {
         type Type = extern "system-unwind" fn(*mut tTJSVariant);
         let ptr = unsafe {
@@ -3321,6 +3336,12 @@ impl From<&str> for tTJSVariant {
         let mut encoded: Vec<_> = value.encode_utf16().collect();
         encoded.push(0);
         Self::from(encoded.as_ptr())
+    }
+}
+
+impl From<&String> for tTJSVariant {
+    fn from(value: &String) -> Self {
+        Self::from(value.as_str())
     }
 }
 
@@ -4853,6 +4874,30 @@ impl Deref for tTJSVariantClosure {
     type Target = tTJSVariantClosure_S;
     fn deref(&self) -> &Self::Target {
         &self._base
+    }
+}
+
+/// Owned reference-counted wrapper around [`tTJSVariantClosure`].
+///
+/// Automatically calls [`tTJSVariantClosure::release`] when dropped.
+pub struct tTJSVariantClosureRef(tTJSVariantClosure);
+
+impl Deref for tTJSVariantClosureRef {
+    type Target = tTJSVariantClosure;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for tTJSVariantClosureRef {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for tTJSVariantClosureRef {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 

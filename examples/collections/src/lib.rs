@@ -1,0 +1,295 @@
+use krkrz_plugin_base::param::TypeError;
+use krkrz_plugin_base::{tp_stub::*, *};
+use std::ops::{Bound, RangeBounds};
+use std::ptr;
+use std::str::FromStr;
+
+static mut GLOBAL_REF_COUNT_AT_INIT: tjs_int = 0;
+generate_origin_static_block!(b_tree_map);
+
+struct Ranges<T: FromStr = String>(Bound<T>, Bound<T>);
+
+fn parse_range<T: FromStr>(s: &str) -> Result<Ranges<T>, String> {
+    let s = s.trim();
+
+    // Must match "..=" before ".." so "2..=3" isn't split by ".."
+    let (start_str, end_str, inclusive) = if let Some((start, end)) = s.split_once("..=") {
+        (start.trim(), end.trim(), true)
+    } else if let Some((start, end)) = s.split_once("..") {
+        (start.trim(), end.trim(), false)
+    } else {
+        return Err(format!(
+            "Invalid range expression '{s}': expected '..' or '..='"
+        ));
+    };
+
+    let start = if start_str.is_empty() {
+        Bound::Unbounded
+    } else {
+        let val = start_str
+            .parse::<T>()
+            .map_err(|_| format!("Invalid range start value: '{start_str}'"))?;
+        Bound::Included(val)
+    };
+
+    let end = if end_str.is_empty() {
+        if inclusive {
+            return Err("Inclusive range '..=' requires an end value".to_string());
+        }
+        Bound::Unbounded
+    } else {
+        let val = end_str
+            .parse::<T>()
+            .map_err(|_| format!("Invalid range end value: '{end_str}'"))?;
+        if inclusive {
+            Bound::Included(val)
+        } else {
+            Bound::Excluded(val)
+        }
+    };
+
+    Ok(Ranges(start, end))
+}
+
+impl<T: FromStr> RangeBounds<T> for Ranges<T> {
+    fn start_bound(&self) -> Bound<&T> {
+        self.0.as_ref()
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        self.1.as_ref()
+    }
+    fn contains<U>(&self, item: &U) -> bool
+    where
+        T: PartialOrd<U>,
+        U: ?Sized + PartialOrd<T>,
+    {
+        (self.0.as_ref(), self.1.as_ref()).contains(item)
+    }
+}
+
+enum Error {
+    String(String),
+    Type(TypeError),
+}
+
+impl From<String> for Error {
+    fn from(value: String) -> Self {
+        Error::String(value)
+    }
+}
+
+impl From<TypeError> for Error {
+    fn from(value: TypeError) -> Self {
+        Error::Type(value)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(value: &str) -> Self {
+        Error::String(value.to_string())
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::String(s) => f.write_str(s),
+            Error::Type(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl<'a> TjsParam<'a> for Ranges<String> {
+    type Error = Error;
+    fn to_param(param: &'a mut tTJSVariant) -> Result<Self, Self::Error> {
+        Ok(parse_range(&parse_key(param))?)
+    }
+}
+
+struct BTreeMap(std::collections::BTreeMap<String, tTJSVariant>);
+
+fn parse_key(key: &mut tTJSVariant) -> String {
+    if !key.is_string() {
+        key.to_string();
+    }
+    ttstr::from(key.as_string_no_add_ref()).to_string()
+}
+
+#[Tjs2Class]
+#[tjs(dispatch, no_prop_get_method)]
+impl BTreeMap {
+    fn new() -> Self {
+        Self(Default::default())
+    }
+
+    fn append(&mut self, another: &mut tTJSVariant) {
+        if !Self::is_instance_of2(another) {
+            throw_exception_message("another is not BTreeMap.");
+        }
+        self.0.append(&mut Self::get_ref2(another).0)
+    }
+
+    fn clear(&mut self) {
+        self.0.clear()
+    }
+
+    fn contains_key(&self, key: &mut tTJSVariant) -> bool {
+        self.0.contains_key(&parse_key(key))
+    }
+
+    fn for_each(&self, callback: &mut tTJSVariant) {
+        let mut callback = callback.as_object_closure2();
+        for (k, v) in self.0.iter() {
+            let mut k = tTJSVariant::from(k);
+            let mut v = v.clone();
+            let mut args = [(&mut k) as *mut _, (&mut v) as *mut _];
+            let r = unsafe {
+                callback.func_call(
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    args.len() as i32,
+                    args.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            };
+            if TJS_FAILED(r) {
+                throw_exception_message!("Failed to call callback method: {}", r);
+            }
+        }
+    }
+
+    fn get(&self, key: &mut tTJSVariant) -> tTJSVariant {
+        self.0.get(&parse_key(key)).cloned().unwrap_or_default()
+    }
+
+    fn insert(&mut self, key: &mut tTJSVariant, value: &mut tTJSVariant) -> tTJSVariant {
+        self.0
+            .insert(parse_key(key), value.clone())
+            .unwrap_or_default()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> u128 {
+        self.0.len() as u128
+    }
+
+    fn range(&self, range: Ranges<String>) -> tTJSVariant {
+        let my = Self(
+            self.0
+                .range(range)
+                .map(|(a, b)| (a.clone(), b.clone()))
+                .collect(),
+        );
+        let t = Self::create(my);
+        let r = tTJSVariant::from(t);
+        unsafe { (*t).release() };
+        r
+    }
+
+    fn remove(&mut self, key: &mut tTJSVariant) -> tTJSVariant {
+        self.0.remove(&parse_key(key)).unwrap_or_default()
+    }
+
+    fn to_dict(&self) -> tTJSVariant {
+        let mut d = tTJSVariant::new();
+        let s = ttstr::from(tjs_w!("return new Dictionary();"));
+        unsafe { TVPExecuteScript(&s, &mut d) };
+        let o = d.as_object_no_add_ref();
+        for (k, v) in self.0.iter() {
+            let t = ttstr::from(k);
+            let re =
+                unsafe { (*o).prop_set(TJS_MEMBERENSURE as u32, t.c_str(), ptr::null_mut(), v, o) };
+            if TJS_FAILED(re) {
+                throw_exception_message!("Failed to set member {} on dict: {}", k, re);
+            }
+        }
+        d
+    }
+
+    #[tjs(object_dispatch)]
+    fn prop_get(
+        &self,
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        if !result.is_null() {
+            let result = unsafe { &mut *result };
+            let s = ttstr::from(membername).to_string();
+            match self.0.get(&s) {
+                Some(s) => result.assign(s),
+                None => result.assign(()),
+            };
+        }
+        TJS_S_OK
+    }
+
+    #[tjs(object_dispatch)]
+    fn prop_set(
+        &mut self,
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        param: *const tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        let s = ttstr::from(membername).to_string();
+        if param.is_null() {
+            self.0.insert(s, tTJSVariant::new());
+        } else {
+            self.0.insert(s, tTJSVariant::from(unsafe { &*param }));
+        }
+        TJS_S_OK
+    }
+
+    #[tjs(object_dispatch)]
+    fn delete_member(
+        &mut self,
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        let key = ttstr::from(membername).to_string();
+        match self.0.remove(&key) {
+            Some(_) => TJS_S_OK,
+            None => TJS_E_MEMBERNOTFOUND,
+        }
+    }
+}
+
+#[unsafe(export_name = "V2Link")]
+unsafe extern "system-unwind" fn v2_link(exporter: *mut iTVPFunctionExporter) -> i32 {
+    unsafe { TVPInitImportStub(exporter) };
+    let b_tree_map = BTreeMap::create_native_class().1;
+    register_var!(b_tree_map);
+    unsafe { GLOBAL_REF_COUNT_AT_INIT = TVPPluginGlobalRefCount };
+    0
+}
+
+#[unsafe(export_name = "V2Unlink")]
+unsafe extern "system-unwind" fn v2_unlink() -> i32 {
+    if unsafe { TVPPluginGlobalRefCount > GLOBAL_REF_COUNT_AT_INIT } {
+        log!("[collections]Can not unlink plugin");
+        return TJS_E_FAIL;
+    }
+    unregister_var!(b_tree_map);
+    unsafe { TVPUninitImportStub() };
+    0
+}

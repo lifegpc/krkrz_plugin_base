@@ -46,7 +46,13 @@ unsafe extern "C-unwind" fn ncm_finalize(
 
 static mut SIMPLE_CLASS_CID: tjs_int32 = -1;
 static mut GLOBAL_REF_COUNT_AT_INIT: tjs_int = 0;
-generate_origin_static_block!(simple_class, n_class, my_point);
+generate_origin_static_block!(
+    simple_class,
+    n_class,
+    my_point,
+    dispatch_point,
+    dispatch_large
+);
 
 unsafe extern "C-unwind" fn ncm_construct(
     _result: *mut tTJSVariant,
@@ -198,13 +204,176 @@ impl Drop for MyPoint {
     }
 }
 
+struct DispatchPoint {
+    x: i64,
+    y: i64,
+}
+
+#[Tjs2Class]
+#[tjs(dispatch)]
+impl DispatchPoint {
+    fn new(x: Option<i64>, y: Option<i64>) -> Self {
+        Self {
+            x: x.unwrap_or_default(),
+            y: y.unwrap_or_default(),
+        }
+    }
+
+    #[tjs(case = camel)]
+    fn from_pair(x: i64, y: i64) -> Self {
+        Self { x, y }
+    }
+
+    fn get_x(&self) -> i64 {
+        self.x
+    }
+    fn set_x(&mut self, x: i64) {
+        self.x = x;
+    }
+    fn get_y(&self) -> i64 {
+        self.y
+    }
+    fn set_y(&mut self, y: i64) {
+        self.y = y;
+    }
+
+    fn sum(&self) -> i64 {
+        self.x + self.y
+    }
+
+    #[tjs(static_method)]
+    fn dims() -> i64 {
+        2
+    }
+
+    #[tjs(class_dispatch = "prop_get")]
+    fn class_prop_get(
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        if unsafe { c_wstr_to_slice(membername) } == tjs_ws!("dynamicTag") {
+            if !result.is_null() {
+                unsafe { (*result).assign("from_class_dispatch") };
+            }
+            return TJS_S_OK;
+        }
+        TJS_E_MEMBERNOTFOUND
+    }
+
+    #[tjs(object_dispatch)]
+    fn prop_get(
+        &mut self,
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        if unsafe { c_wstr_to_slice(membername) } == tjs_ws!("dynamicValue") {
+            if !result.is_null() {
+                unsafe { (*result).assign(self.x + self.y) };
+            }
+            return TJS_S_OK;
+        }
+        TJS_E_MEMBERNOTFOUND
+    }
+}
+
+impl Drop for DispatchPoint {
+    fn drop(&mut self) {
+        log!("DispatchPoint: Dropped x={} y={}", self.x, self.y);
+    }
+}
+
+struct DispatchLarge {
+    v: i64,
+}
+
+#[Tjs2Class]
+#[tjs(dispatch)]
+impl DispatchLarge {
+    fn new(v: Option<i64>) -> Self {
+        Self {
+            v: v.unwrap_or_default(),
+        }
+    }
+    fn get_p1(&self) -> i64 {
+        self.v + 1
+    }
+    fn set_p1(&mut self, v: i64) {
+        self.v = v;
+    }
+    fn get_p2(&self) -> i64 {
+        self.v + 2
+    }
+    fn get_p3(&self) -> i64 {
+        self.v + 3
+    }
+    fn get_p4(&self) -> i64 {
+        self.v + 4
+    }
+    fn get_p5(&self) -> i64 {
+        self.v + 5
+    }
+    fn get_p6(&self) -> i64 {
+        self.v + 6
+    }
+    fn get_p7(&self) -> i64 {
+        self.v + 7
+    }
+    fn get_p8(&self) -> i64 {
+        self.v + 8
+    }
+    fn m1(&self) -> i64 {
+        1
+    }
+    fn m2(&self) -> i64 {
+        2
+    }
+    fn m3(&self) -> i64 {
+        3
+    }
+    fn m4(&self) -> i64 {
+        4
+    }
+    fn m5(&self) -> i64 {
+        5
+    }
+    fn m6(&self) -> i64 {
+        6
+    }
+    fn m7(&self) -> i64 {
+        7
+    }
+    fn m8(&self) -> i64 {
+        8
+    }
+}
+
 #[unsafe(export_name = "V2Link")]
 unsafe extern "system-unwind" fn v2_link(exporter: *mut iTVPFunctionExporter) -> i32 {
     unsafe { TVPInitImportStub(exporter) };
     let simple_class = create_native_class();
     let n_class = NClass::create_native_class().1;
     let my_point = MyPoint::create_native_class().1;
-    register_var!(simple_class, n_class, my_point);
+    let dispatch_point = DispatchPoint::create_native_class().1;
+    let dispatch_large = DispatchLarge::create_native_class().1;
+    register_var!(
+        simple_class,
+        n_class,
+        my_point,
+        dispatch_point,
+        dispatch_large
+    );
     unsafe { GLOBAL_REF_COUNT_AT_INIT = TVPPluginGlobalRefCount };
     0
 }
@@ -215,7 +384,13 @@ unsafe extern "system-unwind" fn v2_unlink() -> i32 {
         log!("[simple-class]Can not unlink plugin");
         return TJS_E_FAIL;
     }
-    unregister_var!(simple_class, n_class, my_point);
+    unregister_var!(
+        simple_class,
+        n_class,
+        my_point,
+        dispatch_point,
+        dispatch_large
+    );
     log!("[simple-class]unlinked plugin");
     unsafe { TVPUninitImportStub() };
     0

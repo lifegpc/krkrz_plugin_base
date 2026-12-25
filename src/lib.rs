@@ -25,12 +25,30 @@ pub use r#async::AsyncExecutor;
 #[cfg(feature = "serde")]
 pub use krkrz_plugin_base_macros::tjs2_serde_get_args;
 pub use krkrz_plugin_base_macros::{
-    Tjs2Class, generate_origin_static_block, register_var, tjs, tjs_w, tjs2_function,
+    Tjs2Class, generate_origin_static_block, register_var, tjs, tjs_w, tjs_ws, tjs2_function,
     tjs2_get_args, unregister_var,
 };
 pub use param::TjsParam;
 #[cfg(feature = "serde")]
 pub use value::TJSVariant;
+
+/// Converts a null-terminated `tjs_char` pointer to a `&[u16]` slice including the trailing NUL,
+/// matching the format produced by [`tjs_ws!`].
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to a valid null-terminated UTF-16 string.
+pub unsafe fn c_wstr_to_slice<'a>(ptr: *const tjs_char) -> &'a [u16] {
+    if ptr.is_null() {
+        return &[];
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(ptr, len + 1)
+    }
+}
 
 /// Implements `ClassInstanceInfo` for plain function objects.
 ///
@@ -275,5 +293,13 @@ mod tests {
         let mut dynamic = tjs2_serde_get_args!(12, *values, "text")?;
         let _ = (dynamic.len(), dynamic.as_mut_ptr());
         Ok(())
+    }
+
+    #[test]
+    fn c_wstr_to_slice_matches_tjs_ws() {
+        let ptr = tjs_w!("hello");
+        let slice = unsafe { c_wstr_to_slice(ptr) };
+        assert_eq!(slice, tjs_ws!("hello"));
+        assert!(unsafe { c_wstr_to_slice(std::ptr::null()) }.is_empty());
     }
 }

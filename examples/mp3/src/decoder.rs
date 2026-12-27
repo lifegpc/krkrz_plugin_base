@@ -19,6 +19,7 @@ pub(crate) struct Mp3Playback<R: Read = BufReader<IStreamWrapper>> {
     decoder: Option<Mp3Decoder<R>>,
     frame: Option<Frame>,
     frame_offset: usize,
+    data_offset: u64,
     format: AudioFormat,
     ended: bool,
 }
@@ -30,7 +31,8 @@ impl Mp3Playback<BufReader<IStreamWrapper>> {
 }
 
 impl<R: Read + Seek> Mp3Playback<R> {
-    fn from_reader(reader: R) -> Result<Self, ()> {
+    fn from_reader(mut reader: R) -> Result<Self, ()> {
+        let data_offset = skip_id3v2_tags(&mut reader).map_err(|_| ())?;
         let mut decoder = Mp3Decoder::new(reader);
         let frame = decoder.next_frame().map_err(|_| ())?;
         let format = AudioFormat {
@@ -45,6 +47,7 @@ impl<R: Read + Seek> Mp3Playback<R> {
             decoder: Some(decoder),
             frame: Some(frame),
             frame_offset: 0,
+            data_offset,
             format,
             ended: false,
         })
@@ -122,7 +125,7 @@ impl<R: Read + Seek> Mp3Playback<R> {
     pub(crate) fn seek(&mut self, sample_position: u64) -> Result<(), ()> {
         let decoder = self.decoder.take().ok_or(())?;
         let mut reader = decoder.into_inner();
-        reader.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+        reader.seek(SeekFrom::Start(self.data_offset)).map_err(|_| ())?;
 
         let mut decoder = Mp3Decoder::new(reader);
         let frame = decoder.next_frame().map_err(|_| ())?;
@@ -183,6 +186,36 @@ impl<R: Read + Seek> Mp3Playback<R> {
             Err(_) => None,
         }
     }
+}
+
+/// Advance `reader` past any leading ID3v2 tags and return the byte offset
+/// where MPEG audio frames begin.
+fn skip_id3v2_tags<R: Read + Seek>(reader: &mut R) -> std::io::Result<u64> {
+    let mut offset = 0u64;
+    let mut header = [0u8; 10];
+
+    loop {
+        reader.seek(SeekFrom::Start(offset))?;
+        if reader.read(&mut header)? < header.len() {
+            break;
+        }
+        if &header[0..3] != b"ID3"
+            || header[3] == 0xff
+            || header[4] == 0xff
+            || header[6..10].iter().any(|&b| b & 0x80 != 0)
+        {
+            break;
+        }
+        let tag_size = ((header[6] as u64) << 21)
+            | ((header[7] as u64) << 14)
+            | ((header[8] as u64) << 7)
+            | (header[9] as u64);
+        let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+        offset = offset.saturating_add(10 + tag_size + footer);
+    }
+
+    reader.seek(SeekFrom::Start(offset))?;
+    Ok(offset)
 }
 
 fn pcm16(sample: f32) -> i16 {

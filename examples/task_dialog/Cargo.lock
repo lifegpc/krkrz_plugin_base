@@ -334,6 +334,7 @@ dependencies = [
 name = "task_dialog"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "krkrz_plugin_base",
  "windows",
  "winresource",

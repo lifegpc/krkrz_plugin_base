@@ -10,13 +10,22 @@ use windows::Win32::UI::Controls::{
     TDF_NO_SET_FOREGROUND, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_RTL_LAYOUT,
     TDF_SHOW_MARQUEE_PROGRESS_BAR, TDF_SHOW_PROGRESS_BAR, TDF_SIZE_TO_CONTENT,
     TDF_USE_COMMAND_LINKS, TDF_USE_COMMAND_LINKS_NO_ICON, TDF_USE_HICON_FOOTER, TDF_USE_HICON_MAIN,
-    TDF_VERIFICATION_FLAG_CHECKED, TaskDialogIndirect,
+    TDF_VERIFICATION_FLAG_CHECKED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IDABORT, IDCANCEL, IDCLOSE, IDCONTINUE, IDHELP, IDIGNORE, IDNO, IDOK, IDRETRY, IDTRYAGAIN,
     IDYES,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, HRESULT, PCWSTR};
+
+unsafe extern "C" {
+    fn task_dialog_indirect(
+        ptaskconfig: *const TASKDIALOGCONFIG,
+        pnbutton: *mut i32,
+        pnradiobutton: *mut i32,
+        pfverificationflagchecked: *mut BOOL,
+    ) -> HRESULT;
+}
 
 static mut GLOBAL_REF_COUNT_AT_INIT: tjs_int = 0;
 generate_origin_static_block!(task_dialog);
@@ -374,8 +383,16 @@ impl TaskDialog {
             self.cfg.hwndParent = HWND(hwnd as *mut _);
         }
         let mut clicked_button: i32 = 0;
-        unsafe { TaskDialogIndirect(&self.cfg, Some(&mut clicked_button), None, None) }
-            .map_err(|x| std::io::Error::from_raw_os_error(x.code().0))?;
+        unsafe {
+            task_dialog_indirect(
+                &self.cfg,
+                &mut clicked_button,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+        .ok()
+        .map_err(|x| std::io::Error::from_raw_os_error(x.code().0))?;
         Ok(clicked_button as i64)
     }
 }

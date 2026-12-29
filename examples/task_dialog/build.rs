@@ -6,6 +6,8 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=src/task_dialog_wrapper.cpp");
+    println!("cargo:rerun-if-changed=task_dialog.manifest");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     if let Ok(head) = std::fs::read_to_string("../../.git/HEAD") {
         if let Some(ref_path) = head.strip_prefix("ref: ") {
@@ -49,11 +51,22 @@ fn main() {
 
     println!("cargo:rustc-env=FULL_DLL_VERSION={display_version}");
 
+    cc::Build::new()
+        .cpp(true)
+        .define("ISOLATION_AWARE_ENABLED", "1")
+        .flag_if_supported("-std=c++17")
+        .flag_if_supported("/std:c++17")
+        .flag_if_supported("/utf-8")
+        .file("src/task_dialog_wrapper.cpp")
+        .compile("task_dialog_wrapper");
+
     let mut res = winresource::WindowsResource::new();
     res.set_version_info(winresource::VersionInfo::FILEVERSION, packed_version)
         .set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed_version)
+        .set_version_info(winresource::VersionInfo::FILETYPE, 2)
         .set("FileVersion", &display_version)
-        .set("ProductVersion", &display_version);
+        .set("ProductVersion", &display_version)
+        .set_manifest_file("task_dialog.manifest");
 
     res.compile().expect("Failed to compile version resource.");
 }

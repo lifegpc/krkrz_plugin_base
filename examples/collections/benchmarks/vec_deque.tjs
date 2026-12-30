@@ -1,0 +1,464 @@
+// Benchmark comparing collections.dll VecDeque vs built-in Array in TJS2.
+//
+// Usage:
+//   Ensure collections.dll and temporal.dll are alongside this script or in the
+//   plugin search path, then run this script in KirikiriZ (krkrz).
+
+if (typeof global.VecDeque == "undefined")
+{
+    Plugins.link("collections.dll");
+}
+if (typeof global.Temporal == "undefined")
+{
+    Plugins.link("temporal.dll");
+}
+
+// Iteration counts (front/queue/contains are kept smaller because Array is O(n) per op)
+var N_BACK = 100000;
+var N_FRONT = 30000;
+var N_QUEUE = 30000;
+var N_ACCESS = 100000;
+var N_CONTAINS_SIZE = 2000;
+var N_CONTAINS = 200;
+
+function measure(fn)
+{
+    var start = Temporal.Now.instant();
+    fn();
+    var end = Temporal.Now.instant();
+    return end.epochNanoseconds - start.epochNanoseconds;
+}
+
+function formatRatio(vdNs, arrNs)
+{
+    if (vdNs <= 0 && arrNs <= 0)
+    {
+        return "n/a (<100 ns)";
+    }
+    if (vdNs <= 0)
+    {
+        return "VecDeque >> Array (vd <100 ns)";
+    }
+    if (arrNs <= 0)
+    {
+        return "Array >> VecDeque (arr <100 ns)";
+    }
+    if (vdNs < arrNs)
+    {
+        return "VecDeque " + "%.2f".sprintf(real(arrNs) / vdNs) + "x faster";
+    }
+    if (arrNs < vdNs)
+    {
+        return "Array " + "%.2f".sprintf(real(vdNs) / arrNs) + "x faster";
+    }
+    return "tie";
+}
+
+function report(name, n, vdNs, arrNs)
+{
+    var vdMs = real(vdNs) / 1000000.0;
+    var arrMs = real(arrNs) / 1000000.0;
+    var line = "%-28s (N=%-6d) | VecDeque: %9.4f ms | Array: %9.4f ms | %s".sprintf(
+        name,
+        n,
+        vdMs,
+        arrMs,
+        formatRatio(vdNs, arrNs)
+    );
+    Debug.message(line);
+}
+
+// Shared containers for setup/teardown benchmarks
+var gVec = void;
+var gArr = void;
+
+function resetVec(n)
+{
+    gVec = VecDeque.with_capacity(n);
+    for (var i = 0; i < n; i++)
+    {
+        gVec.push_back(i);
+    }
+}
+
+function resetArr(n)
+{
+    gArr = new Array();
+    for (var i = 0; i < n; i++)
+    {
+        gArr.push(i);
+    }
+}
+
+function benchPushBack()
+{
+    var vdMs = measure(function() {
+        var n = N_BACK;
+        var v = VecDeque.with_capacity(n);
+        for (var i = 0; i < n; i++)
+        {
+            v.push_back(i);
+        }
+    });
+
+    var arrMs = measure(function() {
+        var a = new Array();
+        var n = N_BACK;
+        for (var i = 0; i < n; i++)
+        {
+            a.push(i);
+        }
+    });
+
+    report("push_back / push", N_BACK, vdMs, arrMs);
+}
+
+function benchPopBack()
+{
+    resetVec(N_BACK);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_BACK;
+        for (var i = 0; i < n; i++)
+        {
+            v.pop_back();
+        }
+    });
+
+    resetArr(N_BACK);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_BACK;
+        for (var i = 0; i < n; i++)
+        {
+            a.pop();
+        }
+    });
+
+    report("pop_back / pop", N_BACK, vdMs, arrMs);
+}
+
+function benchPushFront()
+{
+    var vdMs = measure(function() {
+        var n = N_FRONT;
+        var v = VecDeque.with_capacity(n);
+        for (var i = 0; i < n; i++)
+        {
+            v.push_front(i);
+        }
+    });
+
+    var arrMs = measure(function() {
+        var a = new Array();
+        var n = N_FRONT;
+        for (var i = 0; i < n; i++)
+        {
+            a.unshift(i);
+        }
+    });
+
+    report("push_front / unshift", N_FRONT, vdMs, arrMs);
+}
+
+function benchPopFront()
+{
+    resetVec(N_FRONT);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_FRONT;
+        for (var i = 0; i < n; i++)
+        {
+            v.pop_front();
+        }
+    });
+
+    resetArr(N_FRONT);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_FRONT;
+        for (var i = 0; i < n; i++)
+        {
+            a.shift();
+        }
+    });
+
+    report("pop_front / shift", N_FRONT, vdMs, arrMs);
+}
+
+function benchFifoQueue()
+{
+    resetVec(N_QUEUE);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_QUEUE;
+        for (var i = 0; i < n; i++)
+        {
+            v.push_back(i);
+            v.pop_front();
+        }
+    });
+
+    resetArr(N_QUEUE);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_QUEUE;
+        for (var i = 0; i < n; i++)
+        {
+            a.push(i);
+            a.shift();
+        }
+    });
+
+    report("FIFO (push_back+pop_front)", N_QUEUE, vdMs, arrMs);
+}
+
+function benchReadGet()
+{
+    resetVec(N_ACCESS);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_ACCESS;
+        var sum = 0;
+        for (var i = 0; i < n; i++)
+        {
+            sum += v.get(i);
+        }
+        return sum;
+    });
+
+    resetArr(N_ACCESS);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_ACCESS;
+        var sum = 0;
+        for (var i = 0; i < n; i++)
+        {
+            sum += a[i];
+        }
+        return sum;
+    });
+
+    report("read get(i) / a[i]", N_ACCESS, vdMs, arrMs);
+}
+
+function benchReadIndex()
+{
+    resetVec(N_ACCESS);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_ACCESS;
+        var sum = 0;
+        for (var i = 0; i < n; i++)
+        {
+            sum += v[i];
+        }
+        return sum;
+    });
+
+    resetArr(N_ACCESS);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_ACCESS;
+        var sum = 0;
+        for (var i = 0; i < n; i++)
+        {
+            sum += a[i];
+        }
+        return sum;
+    });
+
+    report("read v[i] / a[i]", N_ACCESS, vdMs, arrMs);
+}
+
+function benchWriteSet()
+{
+    resetVec(N_ACCESS);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_ACCESS;
+        for (var i = 0; i < n; i++)
+        {
+            v.set(i, i + 1);
+        }
+    });
+
+    resetArr(N_ACCESS);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_ACCESS;
+        for (var i = 0; i < n; i++)
+        {
+            a[i] = i + 1;
+        }
+    });
+
+    report("write set(i,v) / a[i]", N_ACCESS, vdMs, arrMs);
+}
+
+function benchWriteIndex()
+{
+    resetVec(N_ACCESS);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_ACCESS;
+        for (var i = 0; i < n; i++)
+        {
+            v[i] = i + 1;
+        }
+    });
+
+    resetArr(N_ACCESS);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_ACCESS;
+        for (var i = 0; i < n; i++)
+        {
+            a[i] = i + 1;
+        }
+    });
+
+    report("write v[i] / a[i]", N_ACCESS, vdMs, arrMs);
+}
+
+function benchFrontBackPeek()
+{
+    resetVec(N_FRONT);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_ACCESS;
+        var sum = 0;
+        for (var i = 0; i < n; i++)
+        {
+            sum += v.front + v.back;
+        }
+        return sum;
+    });
+
+    resetArr(N_FRONT);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_ACCESS;
+        var sum = 0;
+        for (var i = 0; i < n; i++)
+        {
+            sum += a[0] + a[a.count - 1];
+        }
+        return sum;
+    });
+
+    report("peek front+back", N_ACCESS, vdMs, arrMs);
+}
+
+function benchContains()
+{
+    resetVec(N_CONTAINS_SIZE);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_CONTAINS;
+        var target = N_CONTAINS_SIZE - 1;
+        var found = 0;
+        for (var i = 0; i < n; i++)
+        {
+            if (v.contains(target))
+            {
+                found++;
+            }
+        }
+        return found;
+    });
+
+    resetArr(N_CONTAINS_SIZE);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_CONTAINS;
+        var target = N_CONTAINS_SIZE - 1;
+        var found = 0;
+        for (var i = 0; i < n; i++)
+        {
+            if (a.find(target) >= 0)
+            {
+                found++;
+            }
+        }
+        return found;
+    });
+
+    report("contains / find (worst)", N_CONTAINS, vdMs, arrMs);
+}
+
+function benchFind()
+{
+    resetVec(N_CONTAINS_SIZE);
+    var vdMs = measure(function() {
+        var v = gVec;
+        var n = N_CONTAINS;
+        var target = N_CONTAINS_SIZE - 1;
+        var found = 0;
+        for (var i = 0; i < n; i++)
+        {
+            if (v.find(target) >= 0)
+            {
+                found++;
+            }
+        }
+        return found;
+    });
+
+    resetArr(N_CONTAINS_SIZE);
+    var arrMs = measure(function() {
+        var a = gArr;
+        var n = N_CONTAINS;
+        var target = N_CONTAINS_SIZE - 1;
+        var found = 0;
+        for (var i = 0; i < n; i++)
+        {
+            if (a.find(target) >= 0)
+            {
+                found++;
+            }
+        }
+        return found;
+    });
+
+    report("find / find (worst)", N_CONTAINS, vdMs, arrMs);
+}
+
+function benchClear()
+{
+    resetVec(N_BACK);
+    var vdMs = measure(function() {
+        gVec.clear();
+    });
+
+    resetArr(N_BACK);
+    var arrMs = measure(function() {
+        gArr.clear();
+    });
+
+    report("clear", N_BACK, vdMs, arrMs);
+}
+
+function runBenchmarks()
+{
+    Debug.message("=== VecDeque vs Array Benchmark ===");
+    benchPushBack();
+    benchPopBack();
+    benchPushFront();
+    benchPopFront();
+    benchFifoQueue();
+    benchReadGet();
+    benchReadIndex();
+    benchWriteSet();
+    benchWriteIndex();
+    benchFrontBackPeek();
+    benchContains();
+    benchFind();
+    benchClear();
+    Debug.message("=== Done ===");
+
+    gVec = void;
+    gArr = void;
+}
+
+runBenchmarks();

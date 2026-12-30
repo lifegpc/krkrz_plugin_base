@@ -843,20 +843,48 @@ fn is_option_type(ty: &syn::Type) -> bool {
     extract_option_inner_type(ty).is_some()
 }
 
-fn is_result_type(ty: &syn::Type) -> bool {
-    use syn::{PathArguments, Type, TypePath};
+fn extract_result_ok_type(ty: &syn::Type) -> Option<&syn::Type> {
+    use syn::{GenericArgument, PathArguments, Type, TypePath};
     let inner = peel_type(ty);
     if let Type::Path(TypePath { qself: None, path }) = inner {
         if let Some(segment) = path.segments.last() {
             if segment.ident == "Result" {
                 if let PathArguments::AngleBracketed(args) = &segment.arguments {
                     let len = args.args.len();
-                    return len == 1 || len == 2;
+                    if len == 1 || len == 2 {
+                        if let Some(GenericArgument::Type(ok_ty)) = args.args.first() {
+                            return Some(ok_ty);
+                        }
+                    }
                 }
             }
         }
     }
-    false
+    None
+}
+
+fn is_result_type(ty: &syn::Type) -> bool {
+    extract_result_ok_type(ty).is_some()
+}
+
+fn gen_assign_result(return_type: &ReturnType) -> proc_macro2::TokenStream {
+    let is_option = match return_type {
+        ReturnType::Default => false,
+        ReturnType::Type(_, ty) => {
+            let effective_ty = extract_result_ok_type(ty).unwrap_or(ty);
+            is_option_type(effective_ty)
+        }
+    };
+    if is_option {
+        quote! {
+            match re {
+                ::core::option::Option::Some(v) => (*result).assign(v),
+                ::core::option::Option::None => (*result).assign(()),
+            };
+        }
+    } else {
+        quote! { (*result).assign(re); }
+    }
 }
 
 fn gen_fn_params<'a>(
@@ -1730,6 +1758,7 @@ fn gen_dispatch_tjs2_class(
             } else {
                 quote!()
             };
+            let return_stream = gen_assign_result(&s.sig.output);
             let typed_args = s.sig.inputs.iter().map(|arg| match arg {
                 FnArg::Typed(t) => t,
                 FnArg::Receiver(_) => panic!("static_method can not have a self argument."),
@@ -1755,7 +1784,7 @@ fn gen_dispatch_tjs2_class(
                     let re = #self_ty::#oident(#(#args)*);
                     #result_check
                     if !result.is_null() {
-                        unsafe { (*result).assign(re); }
+                        unsafe { #return_stream }
                     }
                     TJS_S_OK
                 }
@@ -1815,7 +1844,7 @@ fn gen_dispatch_tjs2_class(
         let return_stream = if attrs.return_this {
             quote! { (*result).assign(objthis); }
         } else {
-            quote! { (*result).assign(re); }
+            gen_assign_result(&s.sig.output)
         };
         let typed_args = s.sig.inputs.iter().skip(1).map(|arg| match arg {
             FnArg::Receiver(_) => panic!("params can not have a self argument."),
@@ -1925,6 +1954,7 @@ fn gen_dispatch_tjs2_class(
         } else {
             quote!()
         };
+        let return_stream = gen_assign_result(&s.sig.output);
         let getter_args: Vec<_> = s
             .sig
             .inputs
@@ -1966,7 +1996,7 @@ fn gen_dispatch_tjs2_class(
                 };
                 #result_check
                 if !result.is_null() {
-                    unsafe { (*result).assign(re); }
+                    unsafe { #return_stream }
                 }
                 TJS_S_OK
             }
@@ -2547,6 +2577,7 @@ fn gen_dispatch_tjs2_class(
                     objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
                 ) -> #runtime_crate::tp_stub::tjs_error {
                     use #runtime_crate::{tp_stub::*, *};
+                    let objthis = unsafe { tTJSDispatch::<Self>::from_inner(self) };
                     if membername.is_null() {
                         return #object_func_null_fallback;
                     }
@@ -2563,6 +2594,7 @@ fn gen_dispatch_tjs2_class(
                     objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
                 ) -> #runtime_crate::tp_stub::tjs_error {
                     use #runtime_crate::{tp_stub::*, *};
+                    let objthis = unsafe { tTJSDispatch::<Self>::from_inner(self) };
                     if membername.is_null() {
                         return #object_prop_get_fallback;
                     }
@@ -2579,6 +2611,7 @@ fn gen_dispatch_tjs2_class(
                     objthis: *mut #runtime_crate::tp_stub::iTJSDispatch2,
                 ) -> #runtime_crate::tp_stub::tjs_error {
                     use #runtime_crate::{tp_stub::*, *};
+                    let objthis = unsafe { tTJSDispatch::<Self>::from_inner(self) };
                     if membername.is_null() {
                         return #object_prop_set_fallback;
                     }
@@ -3221,7 +3254,7 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
             let return_stream = if attrs.return_this {
                 quote!((*result).assign(tjs_obj);)
             } else {
-                quote!((*result).assign(re);)
+                gen_assign_result(&s.sig.output)
             };
             let function_serde = attrs.serde;
             let typed_args = s.sig.inputs.iter().skip(1).map(|arg| match arg {
@@ -3334,6 +3367,7 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
                 } else {
                     quote!()
                 };
+                let return_stream = gen_assign_result(&s.sig.output);
                 let function_serde = attrs.serde;
                 let typed_args = s.sig.inputs.iter().map(|arg| match arg {
                     FnArg::Typed(t) => t,
@@ -3357,7 +3391,7 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
                         let re = #self_ty::#oident(#(#args)*);
                         #result
                         if !result.is_null() {
-                            unsafe { (*result).assign(re) };
+                            unsafe { #return_stream }
                         }
                         TJS_S_OK
                     }
@@ -3404,6 +3438,7 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
         } else {
             quote!()
         };
+        let return_stream = gen_assign_result(&s.sig.output);
         let getter_args: Vec<_> = s
             .sig
             .inputs
@@ -3442,7 +3477,7 @@ pub fn Tjs2Class(_attrs: TokenStream, input: TokenStream) -> TokenStream {
                 };
                 #result
                 if !result.is_null() {
-                    unsafe { (*result).assign(re) };
+                    unsafe { #return_stream }
                 }
                 TJS_S_OK
             }

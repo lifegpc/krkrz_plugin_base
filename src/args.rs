@@ -7,6 +7,40 @@
 use crate::tp_stub::tTJSVariant;
 use std::ops::{Deref, DerefMut};
 
+/// Shared interface for owned TJS call argument lists.
+///
+/// This trait is dyn-compatible, so callers can erase different argument list
+/// types behind `&mut dyn Tjs2Args` or `Box<dyn Tjs2Args>`, or accept any of
+/// them via `impl Tjs2Args`.
+pub trait Tjs2Args {
+    /// Returns the number of arguments.
+    fn len(&self) -> usize;
+
+    /// Returns whether this argument list is empty.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the argument pointer list as a slice.
+    fn as_slice(&self) -> &[*mut tTJSVariant];
+
+    /// Returns the argument pointer list as a mutable slice.
+    fn as_mut_slice(&mut self) -> &mut [*mut tTJSVariant];
+
+    /// Returns a pointer to the argument pointer list for TJS dispatch calls.
+    #[inline]
+    fn as_ptr(&self) -> *const *mut tTJSVariant {
+        self.as_slice().as_ptr()
+    }
+
+    /// Returns a mutable pointer to the argument pointer list for TJS dispatch calls.
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut *mut tTJSVariant {
+        self.as_mut_slice().as_mut_ptr()
+    }
+}
+
 /// An owned, fixed-size list of TJS call arguments.
 ///
 /// The variants are boxed so moving this wrapper cannot invalidate the
@@ -23,17 +57,27 @@ impl<const N: usize> Tjs2ArgsArray<N> {
         let params = std::array::from_fn(|index| &mut values[index] as *mut tTJSVariant);
         Self { values, params }
     }
+}
 
-    /// Returns the number of arguments.
+impl<const N: usize> Tjs2Args for Tjs2ArgsArray<N> {
     #[inline]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.values.len()
     }
 
-    /// Returns whether this argument list is empty.
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[*mut tTJSVariant] {
+        &self.params
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [*mut tTJSVariant] {
+        &mut self.params
     }
 }
 
@@ -66,17 +110,27 @@ impl Tjs2ArgsVec {
             .collect();
         Self { values, params }
     }
+}
 
-    /// Returns the number of arguments.
+impl Tjs2Args for Tjs2ArgsVec {
     #[inline]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.values.len()
     }
 
-    /// Returns whether this argument list is empty.
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[*mut tTJSVariant] {
+        &self.params
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [*mut tTJSVariant] {
+        &mut self.params
     }
 }
 

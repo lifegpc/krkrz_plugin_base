@@ -20,7 +20,7 @@ use windows::Win32::System::Com;
 #[cfg(feature = "com")]
 use windows_core::Interface;
 
-pub use args::{Tjs2ArgsArray, Tjs2ArgsVec};
+pub use args::{Tjs2Args, Tjs2ArgsArray, Tjs2ArgsVec};
 pub use r#async::AsyncExecutor;
 #[cfg(feature = "serde")]
 pub use krkrz_plugin_base_macros::tjs2_serde_get_args;
@@ -310,12 +310,30 @@ mod tests {
     // executed because creating a TJS variant requires an initialized engine.
     #[allow(dead_code)]
     fn get_args_macro_typechecks() {
+        fn accept_impl(args: &mut impl Tjs2Args) {
+            let _ = (
+                args.len(),
+                args.is_empty(),
+                args.as_ptr(),
+                args.as_mut_ptr(),
+            );
+        }
+
         let mut fixed = tjs2_get_args!(12, "text");
         let _ = (fixed.len(), fixed.as_mut_ptr());
+        accept_impl(&mut fixed);
 
         let values = vec![34_i64, 56_i64];
         let mut dynamic = tjs2_get_args!(12, *values, "text");
         let _ = (dynamic.len(), dynamic.as_mut_ptr());
+        accept_impl(&mut dynamic);
+
+        let mut erased: Box<dyn Tjs2Args> = if true {
+            Box::new(fixed)
+        } else {
+            Box::new(dynamic)
+        };
+        let _ = (erased.len(), erased.is_empty(), erased.as_mut_ptr());
     }
 
     #[cfg(feature = "serde")]

@@ -139,6 +139,7 @@ impl BTreeMap {
 
     fn for_each(&self, callback: &mut tTJSVariant) {
         let mut callback = callback.as_object_closure2();
+        let mut res = tTJSVariant::new();
         for (k, v) in self.0.iter() {
             let mut k = tTJSVariant::from(k);
             let mut v = v.clone();
@@ -148,7 +149,7 @@ impl BTreeMap {
                     0,
                     ptr::null_mut(),
                     ptr::null_mut(),
-                    ptr::null_mut(),
+                    &mut res,
                     args.len() as i32,
                     args.as_mut_ptr(),
                     ptr::null_mut(),
@@ -157,11 +158,14 @@ impl BTreeMap {
             if TJS_FAILED(r) {
                 throw_exception_message!("Failed to call callback method: {}", r);
             }
+            if res.is_integer() && res.as_integer() == 0 {
+                return;
+            }
         }
     }
 
-    fn get(&self, key: &mut tTJSVariant) -> tTJSVariant {
-        self.0.get(&parse_key(key)).cloned().unwrap_or_default()
+    fn get(&self, key: &mut tTJSVariant) -> Option<&tTJSVariant> {
+        self.0.get(&parse_key(key))
     }
 
     fn insert(&mut self, key: &mut tTJSVariant, value: &mut tTJSVariant) -> tTJSVariant {
@@ -272,6 +276,81 @@ impl BTreeMap {
             None => TJS_E_MEMBERNOTFOUND,
         }
     }
+
+    #[tjs(object_dispatch)]
+    fn enum_members(
+        &self,
+        flag: tjs_uint32,
+        callback: *mut tTJSVariantClosure,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if callback.is_null() {
+            return TJS_E_INVALIDPARAM;
+        }
+        // Disable this check because Array.assign use TJS_IGNOREPROP
+        // if flag & (TJS_IGNOREPROP as u32) != 0 {
+        //     return TJS_E_NOTIMPL;
+        // }
+        let novalue = flag & (TJS_ENUM_NO_VALUE as u32) != 0;
+        let mut res = tTJSVariant::new();
+        let callback_cb = |args: &mut [*mut tTJSVariant], res: &mut tTJSVariant| -> tjs_error {
+            unsafe {
+                (*callback).func_call(
+                    0,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    res,
+                    args.len() as i32,
+                    args.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            }
+        };
+        for (k, v) in self.0.iter() {
+            let k = k.as_str();
+            let r = if novalue {
+                let mut args = tjs2_get_args!(k, 0);
+                callback_cb(args.as_mut_slice(), &mut res)
+            } else {
+                let mut args = tjs2_get_args!(k, 0, v);
+                callback_cb(args.as_mut_slice(), &mut res)
+            };
+            if TJS_FAILED(r) {
+                return r;
+            }
+            if res.is_integer() && res.as_integer() == 0 {
+                break;
+            }
+        }
+        TJS_S_OK
+    }
+
+    #[tjs(object_dispatch)]
+    fn get_count(
+        &self,
+        result: *mut tjs_int,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if !membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        if result.is_null() {
+            return TJS_E_INVALIDPARAM;
+        }
+        match tjs_int::try_from(self.0.len()) {
+            Ok(len) => {
+                unsafe { *result = len };
+                TJS_S_OK
+            }
+            Err(_) => {
+                throw_exception_message!(
+                    "Collection size exceeds i32::MAX. Use len() call istead."
+                );
+            }
+        }
+    }
 }
 
 struct VecDeque(std::collections::VecDeque<tTJSVariant>);
@@ -283,6 +362,10 @@ impl VecDeque {
         Self(Default::default())
     }
 
+    fn with_capacity(capacity: u128) -> Self {
+        Self(std::collections::VecDeque::with_capacity(capacity as usize))
+    }
+
     fn append(&mut self, another: &mut tTJSVariant) {
         if !Self::is_instance_of2(another) {
             throw_exception_message("another is not VecDeque.");
@@ -290,8 +373,8 @@ impl VecDeque {
         self.0.append(&mut Self::get_ref2(another).0)
     }
 
-    fn get_back(&self) -> tTJSVariant {
-        self.0.back().cloned().unwrap_or_default()
+    fn get_back(&self) -> Option<&tTJSVariant> {
+        self.0.back()
     }
 
     fn set_back(&mut self, v: &mut tTJSVariant) {
@@ -314,11 +397,19 @@ impl VecDeque {
     }
 
     fn contains(&self, value: &mut tTJSVariant) -> bool {
-        self.0.contains(value)
+        self.0.iter().any(|v| v.discern_compare(value))
     }
 
-    fn get_front(&self) -> tTJSVariant {
-        self.0.front().cloned().unwrap_or_default()
+    fn find(&self, value: &mut tTJSVariant) -> i128 {
+        self.0
+            .iter()
+            .position(|v| v.discern_compare(value))
+            .map(|index| index as i128)
+            .unwrap_or(-1)
+    }
+
+    fn get_front(&self) -> Option<&tTJSVariant> {
+        self.0.front()
     }
 
     fn set_front(&mut self, v: &mut tTJSVariant) {
@@ -332,8 +423,20 @@ impl VecDeque {
         }
     }
 
-    fn get(&mut self, index: u128) -> tTJSVariant {
-        self.0.get(index as usize).cloned().unwrap_or_default()
+    fn get(&self, index: u128) -> Option<&tTJSVariant> {
+        self.0.get(index as usize)
+    }
+
+    fn len(&self) -> u128 {
+        self.0.len() as u128
+    }
+
+    fn pop_back(&mut self) -> tTJSVariant {
+        self.0.pop_back().unwrap_or_default()
+    }
+
+    fn pop_front(&mut self) -> tTJSVariant {
+        self.0.pop_front().unwrap_or_default()
     }
 
     fn push_back(&mut self, value: &mut tTJSVariant) {
@@ -342,6 +445,18 @@ impl VecDeque {
 
     fn push_front(&mut self, value: &mut tTJSVariant) {
         self.0.push_front(value.clone());
+    }
+
+    fn set(&mut self, index: u128, value: &mut tTJSVariant) {
+        let index = index as usize;
+        if let Some(i) = self.0.get_mut(index) {
+            i.assign(&(*value));
+        } else {
+            for _ in 0..(index - self.0.len()) {
+                self.0.push_back(tTJSVariant::new());
+            }
+            self.0.push_back(value.clone());
+        }
     }
 
     fn to_array(&self) -> tTJSVariant {
@@ -400,6 +515,30 @@ impl VecDeque {
         }
     }
     #[tjs(object_dispatch)]
+    fn prop_get_by_num(
+        &self,
+        _flag: tjs_uint32,
+        num: tjs_int,
+        result: *mut tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if !result.is_null() {
+            let result = unsafe { &mut *result };
+            match usize::try_from(num) {
+                Ok(index) => {
+                    match self.0.get(index) {
+                        Some(r) => result.assign(r),
+                        None => result.assign(()),
+                    };
+                    TJS_S_OK
+                }
+                Err(_) => TJS_E_MEMBERNOTFOUND,
+            }
+        } else {
+            TJS_S_OK
+        }
+    }
+    #[tjs(object_dispatch)]
     fn prop_set(
         &mut self,
         _flag: tjs_uint32,
@@ -411,9 +550,6 @@ impl VecDeque {
         if membername.is_null() {
             return TJS_E_NOTIMPL;
         }
-        if membername.is_null() {
-            return TJS_E_NOTIMPL;
-        }
         let s = ttstr::from(membername).to_string();
         let index = match s.parse::<usize>() {
             Ok(i) => i,
@@ -421,20 +557,84 @@ impl VecDeque {
                 return TJS_E_MEMBERNOTFOUND;
             }
         };
-        let p = if param.is_null() {
-            tTJSVariant::new()
-        } else {
-            tTJSVariant::from(unsafe { &*param })
-        };
         if let Some(i) = self.0.get_mut(index) {
-            i.assign(p);
+            if param.is_null() {
+                i.assign(());
+            } else {
+                i.assign(unsafe { &*param });
+            }
         } else {
             for _ in 0..(index - self.0.len()) {
                 self.0.push_back(tTJSVariant::new());
             }
+            let p = if param.is_null() {
+                tTJSVariant::new()
+            } else {
+                tTJSVariant::from(unsafe { &*param })
+            };
             self.0.push_back(p);
         }
         TJS_S_OK
+    }
+    #[tjs(object_dispatch)]
+    fn prop_set_by_num(
+        &mut self,
+        _flag: tjs_uint32,
+        num: tjs_int,
+        param: *const tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        let index = match usize::try_from(num) {
+            Ok(i) => i,
+            Err(_) => {
+                return TJS_E_MEMBERNOTFOUND;
+            }
+        };
+        if let Some(i) = self.0.get_mut(index) {
+            if param.is_null() {
+                i.assign(());
+            } else {
+                i.assign(unsafe { &*param });
+            }
+        } else {
+            for _ in 0..(index - self.0.len()) {
+                self.0.push_back(tTJSVariant::new());
+            }
+            let p = if param.is_null() {
+                tTJSVariant::new()
+            } else {
+                tTJSVariant::from(unsafe { &*param })
+            };
+            self.0.push_back(p);
+        }
+        TJS_S_OK
+    }
+
+    #[tjs(object_dispatch)]
+    fn get_count(
+        &self,
+        result: *mut tjs_int,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if !membername.is_null() {
+            return TJS_E_NOTIMPL;
+        }
+        if result.is_null() {
+            return TJS_E_INVALIDPARAM;
+        }
+        match tjs_int::try_from(self.0.len()) {
+            Ok(len) => {
+                unsafe { *result = len };
+                TJS_S_OK
+            }
+            Err(_) => {
+                throw_exception_message!(
+                    "Collection size exceeds i32::MAX. Use len() call istead."
+                );
+            }
+        }
     }
 }
 

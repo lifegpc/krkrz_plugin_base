@@ -2287,6 +2287,7 @@ impl tTJSVariant {
         ptr(self, val2)
     }
 
+    #[inline(always)]
     pub fn discern_compare(&self, val2: &tTJSVariant) -> bool {
         type Type = extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> bool;
         let ptr = unsafe {
@@ -4914,11 +4915,11 @@ impl Default for tTJSVariantClosure {
 
 impl PartialEq for tTJSVariant {
     fn eq(&self, other: &Self) -> bool {
-        self.equal(other).as_integer() != 0
+        self.normal_compare(other)
     }
 
     fn ne(&self, other: &Self) -> bool {
-        self.not_equal(other).as_integer() != 0
+        !self.normal_compare(other)
     }
 }
 
@@ -5302,6 +5303,15 @@ impl<T: TJSDispatch> tTJSDispatch<T> {
     }
     unsafe fn from_base<'a>(this: *mut iTJSDispatch2) -> &'a mut Self {
         unsafe { &mut *(this as *mut Self) }
+    }
+
+    /// Recovers the enclosing `*mut iTJSDispatch2` from a pointer to its inner `ni: T`.
+    ///
+    /// # Safety
+    /// `ni` must point to the `ni` field inside a `tTJSDispatch<T>` allocated by
+    /// [`tTJSDispatch::new`].
+    pub unsafe fn from_inner(ni: *mut T) -> *mut iTJSDispatch2 {
+        unsafe { ni.byte_sub(std::mem::offset_of!(Self, ni)) as *mut iTJSDispatch2 }
     }
 
     unsafe extern "C-unwind" fn add_ref(this: *mut iTJSDispatch2) -> tjs_uint {

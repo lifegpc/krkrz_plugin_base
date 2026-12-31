@@ -198,9 +198,26 @@ impl Parse for OriginStaticBlockVars {
     }
 }
 
+struct OriginStaticBlockOn {
+    target: LitStr,
+    vars: Vec<Ident>,
+}
+
+impl Parse for OriginStaticBlockOn {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let target: LitStr = input.parse()?;
+        if !input.cursor().eof() {
+            input.parse::<Comma>()?;
+        }
+        let vars = input.parse::<OriginStaticBlockVars>()?.0;
+        Ok(Self { target, vars })
+    }
+}
+
 struct RegisterVar {
     ident: Ident,
     name: String,
+    ignore_prop: bool,
 }
 
 struct RegisterVars(Vec<RegisterVar>);
@@ -208,6 +225,7 @@ struct RegisterVars(Vec<RegisterVar>);
 impl Parse for RegisterVars {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut case = Case::Pascal;
+        let mut ignore_prop = false;
         let mut data = Vec::new();
         loop {
             if input.cursor().eof() {
@@ -221,12 +239,20 @@ impl Parse for RegisterVars {
                     let value: Ident = fork.parse()?;
                     input.advance_to(&fork);
                     case = parse_case(&value.to_string());
+                } else if ckey == "ignoreprop" {
+                    let value: syn::LitBool = fork.parse()?;
+                    input.advance_to(&fork);
+                    ignore_prop = value.value;
                 } else {
                     return Err(Error::new(key.span(), "Unknown key."));
                 }
             } else {
                 let name = key.to_string().to_case(case);
-                data.push(RegisterVar { ident: key, name });
+                data.push(RegisterVar {
+                    ident: key,
+                    name,
+                    ignore_prop,
+                });
             }
             if input.cursor().eof() {
                 break;
@@ -237,27 +263,308 @@ impl Parse for RegisterVars {
     }
 }
 
+struct RegisterVarsOn {
+    target: LitStr,
+    vars: Vec<RegisterVar>,
+}
+
+impl Parse for RegisterVarsOn {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let target: LitStr = input.parse()?;
+        if !input.cursor().eof() {
+            input.parse::<Comma>()?;
+        }
+        let vars = input.parse::<RegisterVars>()?.0;
+        Ok(Self { target, vars })
+    }
+}
+
+fn origin_ident(target_path: Option<&str>, var: &Ident) -> Ident {
+    let var_const = ccase!(constant, var.to_string());
+    let name = match target_path {
+        Some(path) => {
+            let prefix = path
+                .split('.')
+                .filter(|part| !part.is_empty())
+                .map(|part| ccase!(constant, part))
+                .collect::<Vec<_>>()
+                .join("_");
+            if prefix.is_empty() {
+                format!("ORIGIN_{var_const}")
+            } else {
+                format!("ORIGIN_{prefix}_{var_const}")
+            }
+        }
+        None => format!("ORIGIN_{var_const}"),
+    };
+    Ident::new(&name, var.span())
+}
+
+fn gen_origin_static_block(target_path: Option<&str>, vars: &[Ident]) -> TokenStream {
+    let runtime_crate = runtime_crate();
+    let streams: Vec<_> = vars
+        .iter()
+        .map(|s| {
+            let name = origin_ident(target_path, s);
+            quote!(static mut #name: *mut #runtime_crate::tp_stub::iTJSDispatch2 = std::ptr::null_mut();)
+        })
+        .collect();
+    quote! {
+        #(#streams)*
+    }
+    .into()
+}
+
+fn gen_resolve_target(
+    target_ident: &Ident,
+    target_path: Option<&LitStr>,
+    ignore_prop_last: bool,
+) -> proc_macro2::TokenStream {
+    let Some(target_path) = target_path else {
+        return quote! {
+            let #target_ident = unsafe { TVPGetScriptDispatch() };
+        };
+    };
+    let val_ident = Ident::new("__krkrz_target_val", Span::mixed_site());
+    let next_ident = Ident::new("__krkrz_target_next", Span::mixed_site());
+    let path_str = target_path.value();
+    let parts: Vec<&str> = path_str
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let len = parts.len();
+    let steps: Vec<_> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let seg = LitStr::new(part, target_path.span());
+            let flag = if ignore_prop_last && i + 1 == len {
+                quote!(TJS_IGNOREPROP as u32)
+            } else {
+                quote!(0)
+            };
+            quote! {
+                if !#target_ident.is_null() {
+                    let mut #val_ident = tTJSVariant::new();
+                    let #next_ident = if TJS_SUCCEEDED(unsafe {
+                        (*#target_ident).prop_get(
+                            #flag,
+                            tjs_w!(#seg),
+                            std::ptr::null_mut(),
+                            &mut #val_ident,
+                            #target_ident,
+                        )
+                    }) && #val_ident.is_object()
+                    {
+                        #val_ident.as_object()
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    #val_ident.clear();
+                    unsafe { (*#target_ident).release() };
+                    #target_ident = #next_ident;
+                }
+            }
+        })
+        .collect();
+    quote! {
+        let mut #target_ident = unsafe { TVPGetScriptDispatch() };
+        #(#steps)*
+    }
+}
+
+#[proc_macro]
+/// Resolve an object from TVP global scope using a dotted path string literal.
+///
+/// Prefix the path with `&` (e.g. `tjs2_get_object!("&Foo.bar")`) to pass
+/// `TJS_IGNOREPROP` on the final `prop_get`, matching TJS2's `&obj.member`
+/// property-object lookup semantics.
+///
+/// Returns a [`tTJSVariant`](krkrz_plugin_base::tp_stub::tTJSVariant) holding
+/// the resolved object. Throws a TJS exception if any segment is missing or
+/// not an object.
+pub fn tjs2_get_object(input: TokenStream) -> TokenStream {
+    let raw = parse_macro_input!(input as LitStr);
+    let value = raw.value();
+    let (ignore_prop_last, path) = match value.strip_prefix('&') {
+        Some(rest) => (true, LitStr::new(rest, raw.span())),
+        None => (false, raw.clone()),
+    };
+    let runtime_crate = runtime_crate();
+    let target_ident = Ident::new("__krkrz_target", Span::mixed_site());
+    let resolve_target = gen_resolve_target(&target_ident, Some(&path), ignore_prop_last);
+    let err_msg = LitStr::new(
+        &format!("Failed to resolve TJS object: {value}"),
+        raw.span(),
+    );
+    quote! {{
+        use #runtime_crate::{tp_stub::*, tjs_w};
+        #resolve_target
+        if !#target_ident.is_null() {
+            let __krkrz_var = tTJSVariant::from(#target_ident);
+            unsafe { (*#target_ident).release() };
+            __krkrz_var
+        } else {
+            #runtime_crate::throw_exception_message(#err_msg)
+        }
+    }}
+    .into()
+}
+
+fn gen_register_var(target_path: Option<&LitStr>, vars: &[RegisterVar]) -> TokenStream {
+    let runtime_crate = runtime_crate();
+    let target_ident = Ident::new("__krkrz_target", Span::mixed_site());
+    let path_value = target_path.map(|s| s.value());
+    let resolve_target = gen_resolve_target(&target_ident, target_path, false);
+    let ok_streams: Vec<_> = vars
+        .iter()
+        .map(|s| {
+            let name = LitStr::new(&s.name, s.ident.span());
+            let origin = origin_ident(path_value.as_deref(), &s.ident);
+            let ident = s.ident.clone();
+            let prop_get_flag = if s.ignore_prop {
+                quote!(TJS_IGNOREPROP as u32)
+            } else {
+                quote!(0)
+            };
+            let prop_set_flag = if s.ignore_prop {
+                quote!((TJS_MEMBERENSURE | TJS_IGNOREPROP) as u32)
+            } else {
+                quote!(TJS_MEMBERENSURE as u32)
+            };
+            quote! {
+                let n = tjs_w!(#name);
+                let mut val = tTJSVariant::new();
+                if TJS_SUCCEEDED(unsafe {
+                    (*#target_ident).prop_get(
+                        #prop_get_flag,
+                        n,
+                        std::ptr::null_mut(),
+                        &mut val,
+                        #target_ident,
+                    )
+                }) {
+                    unsafe {
+                        #origin = val.as_object();
+                    }
+                    val.clear();
+                }
+                let val = tTJSVariant::from(#ident);
+                unsafe { (*#ident).release() };
+                unsafe {
+                    (*#target_ident).prop_set(
+                        #prop_set_flag,
+                        n,
+                        std::ptr::null_mut(),
+                        &val,
+                        #target_ident,
+                    )
+                };
+            }
+        })
+        .collect();
+    let err_streams: Vec<_> = vars
+        .iter()
+        .map(|s| {
+            let ident = s.ident.clone();
+            quote!(unsafe { (*#ident).release() };)
+        })
+        .collect();
+    quote! {{
+        use #runtime_crate::tp_stub::*;
+        #resolve_target
+        if !#target_ident.is_null() {
+            #(#ok_streams)*
+            unsafe { (*#target_ident).release() };
+        } else {
+            #(#err_streams)*
+        }
+    }}
+    .into()
+}
+
+fn gen_unregister_var(target_path: Option<&LitStr>, vars: &[RegisterVar]) -> TokenStream {
+    let runtime_crate = runtime_crate();
+    let target_ident = Ident::new("__krkrz_target", Span::mixed_site());
+    let path_value = target_path.map(|s| s.value());
+    let resolve_target = gen_resolve_target(&target_ident, target_path, false);
+    let streams: Vec<_> = vars
+        .iter()
+        .map(|s| {
+            let name = LitStr::new(&s.name, s.ident.span());
+            let origin = origin_ident(path_value.as_deref(), &s.ident);
+            let delete_flag = if s.ignore_prop {
+                quote!(TJS_IGNOREPROP as u32)
+            } else {
+                quote!(0)
+            };
+            let prop_set_flag = if s.ignore_prop {
+                quote!((TJS_MEMBERENSURE | TJS_IGNOREPROP) as u32)
+            } else {
+                quote!(TJS_MEMBERENSURE as u32)
+            };
+            quote! {
+                let n = tjs_w!(#name);
+                unsafe {
+                    (*#target_ident).delete_member(
+                        #delete_flag,
+                        n,
+                        std::ptr::null_mut(),
+                        #target_ident,
+                    )
+                };
+                unsafe {
+                    if !#origin.is_null() {
+                        let val: tTJSVariant = tTJSVariant::from(#origin);
+                        (*#origin).release();
+                        #origin = std::ptr::null_mut();
+                        (*#target_ident).prop_set(
+                            #prop_set_flag,
+                            n,
+                            std::ptr::null_mut(),
+                            &val,
+                            #target_ident,
+                        );
+                    }
+                }
+            }
+        })
+        .collect();
+    quote! {{
+        use #runtime_crate::tp_stub::*;
+        #resolve_target
+        if !#target_ident.is_null() {
+            #(#streams)*
+            unsafe { (*#target_ident).release() };
+        }
+    }}
+    .into()
+}
+
 #[proc_macro]
 /// Generate a list static mut global variable to store original TJS variant
 pub fn generate_origin_static_block(input: TokenStream) -> TokenStream {
     let vars = parse_macro_input!(input as OriginStaticBlockVars).0;
-    let runtime_crate = runtime_crate();
-    let streams: Vec<_> = vars.iter().map(|s| {
-        let name = format!("ORIGIN_{}", ccase!(constant, s.to_string()));
-        let name = Ident::new(&name, s.span());
-        quote!(static mut #name: *mut #runtime_crate::tp_stub::iTJSDispatch2 = std::ptr::null_mut();)
-    }).collect();
-    let stream = quote! {
-        #(#streams)*
-    };
-    stream.into()
+    gen_origin_static_block(None, &vars)
+}
+
+#[proc_macro]
+/// Generate a list of static mut global variables to store original TJS variants on a nested target object.
+///
+/// The first argument is a dotted object path string literal (e.g. `"Array"` or `"Temporal.Now"`).
+/// Generated static names follow `ORIGIN_<PATH>_<VAR>` in `CONSTANT_CASE`.
+pub fn generate_origin_static_block_on(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as OriginStaticBlockOn);
+    let path = input.target.value();
+    gen_origin_static_block(Some(&path), &input.vars)
 }
 
 #[proc_macro]
 /// Regsister variables to TVP global scope.
 ///
 /// Accept a list of variables.
-/// Use case = xxx to specify case of variable name. Default case is [`PascalCase`](Case::Pascal). See [`Case`] for more information.
+/// Use `case = xxx` to specify case of variable name. Default case is [`PascalCase`](Case::Pascal). See [`Case`] for more information.
+/// Use `ignoreprop = true` or `ignoreprop = false` to control whether `TJS_IGNOREPROP` is passed to `prop_get`/`prop_set`. Default is `false`.
 ///
 /// ```ignore
 /// use krkrz_plugin_base::tp_stub::*;
@@ -284,57 +591,18 @@ pub fn generate_origin_static_block(input: TokenStream) -> TokenStream {
 /// ```
 pub fn register_var(input: TokenStream) -> TokenStream {
     let vars = parse_macro_input!(input as RegisterVars).0;
-    let runtime_crate = runtime_crate();
-    let ok_streams: Vec<_> = vars
-        .iter()
-        .map(|s| {
-            let name = LitStr::new(&s.name, s.ident.span());
-            let tname = format!("ORIGIN_{}", ccase!(constant, s.ident.to_string()));
-            let origin = Ident::new(&tname, s.ident.span());
-            let ident = s.ident.clone();
-            quote! {
-                let n = tjs_w!(#name);
-                let mut val = tTJSVariant::new();
-                if TJS_SUCCEEDED(unsafe {
-                    (*global).prop_get(0, n, std::ptr::null_mut(), &mut val, global)
-                }) {
-                    unsafe {
-                        #origin = val.as_object();
-                    }
-                    val.clear();
-                }
-                let val = tTJSVariant::from(#ident);
-                unsafe { (*#ident).release() };
-                unsafe {
-                    (*global).prop_set(
-                        TJS_MEMBERENSURE as u32,
-                        n,
-                        std::ptr::null_mut(),
-                        &val,
-                        global,
-                    )
-                };
-            }
-        })
-        .collect();
-    let err_streams: Vec<_> = vars
-        .iter()
-        .map(|s| {
-            let ident = s.ident.clone();
-            quote!(unsafe { (*#ident).release() };)
-        })
-        .collect();
-    let stream = quote! {{
-        use #runtime_crate::tp_stub::*;
-        let global = unsafe { TVPGetScriptDispatch() };
-        if !global.is_null() {
-            #(#ok_streams)*
-            unsafe { (*global).release() };
-        } else {
-            #(#err_streams)*
-        }
-    }};
-    stream.into()
+    gen_register_var(None, &vars)
+}
+
+#[proc_macro]
+/// Register variables on a target object resolved from TVP global scope.
+///
+/// The first argument is a dotted object path string literal (e.g. `"Array"` or `"Temporal.Now"`).
+/// Remaining arguments match [`register_var!`], including `case = xxx` and `ignoreprop = true/false`.
+/// Original values are stored in statics generated by [`generate_origin_static_block_on!`].
+pub fn register_var_on(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as RegisterVarsOn);
+    gen_register_var(Some(&input.target), &input.vars)
 }
 
 #[proc_macro]
@@ -344,42 +612,17 @@ pub fn register_var(input: TokenStream) -> TokenStream {
 /// See [register_var] for more information.
 pub fn unregister_var(input: TokenStream) -> TokenStream {
     let vars = parse_macro_input!(input as RegisterVars).0;
-    let runtime_crate = runtime_crate();
-    let streams: Vec<_> = vars
-        .iter()
-        .map(|s| {
-            let name = LitStr::new(&s.name, s.ident.span());
-            let tname = format!("ORIGIN_{}", ccase!(constant, s.ident.to_string()));
-            let origin = Ident::new(&tname, s.ident.span());
-            quote! {
-                let n = tjs_w!(#name);
-                unsafe { (*global).delete_member(0, n, std::ptr::null_mut(), global) };
-                unsafe {
-                    if !#origin.is_null() {
-                        let val: tTJSVariant = tTJSVariant::from(#origin);
-                        (*#origin).release();
-                        #origin = std::ptr::null_mut();
-                        (*global).prop_set(
-                            TJS_MEMBERENSURE as u32,
-                            n,
-                            std::ptr::null_mut(),
-                            &val,
-                            global,
-                        );
-                    }
-                }
-            }
-        })
-        .collect();
-    let stream = quote! {{
-        use #runtime_crate::tp_stub::*;
-        let global = unsafe { TVPGetScriptDispatch() };
-        if !global.is_null() {
-            #(#streams)*
-            unsafe { (*global).release() };
-        }
-    }};
-    stream.into()
+    gen_unregister_var(None, &vars)
+}
+
+#[proc_macro]
+/// Unregister variables from a target object resolved from TVP global scope.
+///
+/// Accept same arguments for [`register_var_on!`].
+/// See [`register_var_on!`] for more information.
+pub fn unregister_var_on(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as RegisterVarsOn);
+    gen_unregister_var(Some(&input.target), &input.vars)
 }
 
 #[derive(Default)]
@@ -3889,7 +4132,10 @@ pub fn tjs2_function(attrs: TokenStream, input: TokenStream) -> TokenStream {
     let function_serde = tjs_attrs.serde;
 
     let mut min_args = 0;
-    for (i, arg) in input.sig.inputs.iter().enumerate() {
+    let mut param_idx = 0;
+    let mut param_streams = Vec::new();
+    let mut call_args = Vec::new();
+    for arg in input.sig.inputs.iter() {
         let FnArg::Typed(arg) = arg else {
             return Error::new(arg.span(), "a TJS function can not have a receiver")
                 .into_compile_error()
@@ -3903,36 +4149,25 @@ pub fn tjs2_function(attrs: TokenStream, input: TokenStream) -> TokenStream {
             .into_compile_error()
             .into();
         }
-        if !is_option_type(&arg.ty) {
-            min_args = i + 1;
-        }
-    }
-
-    let param_streams: Vec<_> = input
-        .sig
-        .inputs
-        .iter()
-        .enumerate()
-        .map(|(i, arg)| match arg {
-            FnArg::Typed(arg) => gen_param_stream(arg, i, function_serde),
-            FnArg::Receiver(_) => unreachable!("function receivers were rejected above"),
-        })
-        .collect();
-    let call_args: Vec<_> = input
-        .sig
-        .inputs
-        .iter()
-        .map(|arg| {
-            let FnArg::Typed(arg) = arg else {
-                unreachable!("function receivers were rejected above");
-            };
+        let is_this = match arg_is_this(&arg.attrs) {
+            Ok(is_this) => is_this,
+            Err(error) => return error.into_compile_error().into(),
+        };
+        if is_this {
+            call_args.push(quote!(objthis,));
+        } else {
+            if !is_option_type(&arg.ty) {
+                min_args = param_idx + 1;
+            }
+            param_streams.push(gen_param_stream(arg, param_idx, function_serde));
+            param_idx += 1;
             let syn::Pat::Ident(pattern) = arg.pat.as_ref() else {
                 unreachable!("parameter patterns were validated above");
             };
             let name = pattern.ident.clone();
-            quote!(#name,)
-        })
-        .collect();
+            call_args.push(quote!(#name,));
+        }
+    }
 
     let call_result = match &input.sig.output {
         ReturnType::Default => quote! {},

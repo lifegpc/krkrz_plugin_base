@@ -25,8 +25,9 @@ pub use r#async::AsyncExecutor;
 #[cfg(feature = "serde")]
 pub use krkrz_plugin_base_macros::tjs2_serde_get_args;
 pub use krkrz_plugin_base_macros::{
-    Tjs2Class, generate_origin_static_block, register_var, tjs, tjs_w, tjs_ws, tjs2_function,
-    tjs2_get_args, unregister_var,
+    Tjs2Class, generate_origin_static_block, generate_origin_static_block_on, register_var,
+    register_var_on, tjs, tjs_w, tjs_ws, tjs2_function, tjs2_get_args, tjs2_get_object,
+    unregister_var, unregister_var_on,
 };
 pub use param::TjsParam;
 #[cfg(feature = "serde")]
@@ -302,6 +303,48 @@ pub trait Tjs2Class: Sized {
     fn get_ref2(obj: &mut tTJSVariant) -> impl std::ops::Deref<Target = Self> + std::ops::DerefMut;
 }
 
+pub fn create_text_stream_for_read(name: &str, modestr: &str) -> types::TJSTextReadStream {
+    let name = ttstr::from(name);
+    let modestr = ttstr::from(modestr);
+    types::TJSTextReadStream(unsafe { TVPCreateTextStreamForRead(&name, &modestr) })
+}
+
+pub fn create_text_stream_for_write(name: &str, modestr: &str) -> types::TJSTextWriteStream {
+    let name = ttstr::from(name);
+    let modestr = ttstr::from(modestr);
+    types::TJSTextWriteStream(unsafe { TVPCreateTextStreamForWrite(&name, &modestr) })
+}
+
+#[cfg(feature = "com")]
+pub fn create_binary_stream_for_read(
+    name: &str,
+    modestr: &str,
+) -> std::io::Result<com::IStreamWrapper> {
+    use std::io::{Seek, SeekFrom};
+    let mut stream = com::IStreamWrapper(match create_istream(name, TJS_BS_READ as u32) {
+        Some(s) => s,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Failed to open file: {name}"),
+            ));
+        }
+    });
+    if let Some(ofs) = modestr.find('o') {
+        let digit_chars: Vec<_> = modestr.as_bytes()[ofs + 1..]
+            .iter()
+            .take_while(|&&ch| ch.is_ascii_digit())
+            .map(|&ch| (ch - b'0') as u64)
+            .collect();
+        let mut offset = 0u64;
+        for digit in digit_chars {
+            offset = offset.saturating_mul(10).saturating_add(digit);
+        }
+        stream.seek(SeekFrom::Start(offset))?;
+    }
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +389,51 @@ mod tests {
         let mut dynamic = tjs2_serde_get_args!(12, *values, "text")?;
         let _ = (dynamic.len(), dynamic.as_mut_ptr());
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn register_var_macro_typechecks(
+        foo_bar: *mut iTJSDispatch2,
+        assign: *mut iTJSDispatch2,
+        new_method: *mut iTJSDispatch2,
+    ) {
+        generate_origin_static_block!(foo_bar);
+        generate_origin_static_block_on!("Array", assign);
+        generate_origin_static_block_on!("Temporal.Now", new_method);
+
+        let _: *mut iTJSDispatch2 = unsafe { ORIGIN_FOO_BAR };
+        let _: *mut iTJSDispatch2 = unsafe { ORIGIN_ARRAY_ASSIGN };
+        let _: *mut iTJSDispatch2 = unsafe { ORIGIN_TEMPORAL_NOW_NEW_METHOD };
+
+        register_var!(case = camel, ignoreprop = true, foo_bar);
+        unregister_var!(case = camel, ignoreprop = true, foo_bar);
+        register_var!(ignoreprop = false, foo_bar);
+        unregister_var!(ignoreprop = false, foo_bar);
+
+        register_var_on!("Array", case = camel, ignoreprop = true, assign);
+        unregister_var_on!("Array", case = camel, ignoreprop = true, assign);
+
+        register_var_on!("Temporal.Now", case = camel, new_method);
+        unregister_var_on!("Temporal.Now", case = camel, new_method);
+    }
+
+    #[allow(dead_code)]
+    fn tjs2_function_this_typechecks() {
+        #[tjs2_function]
+        fn array_assign(#[tjs(this)] _this: *mut iTJSDispatch2) {}
+
+        #[tjs2_function]
+        fn array_push_val(#[tjs(this)] _this: *mut iTJSDispatch2, _val: i64, _opt: Option<i64>) {}
+
+        let _ = create_array_assign;
+        let _ = create_array_push_val;
+    }
+
+    #[allow(dead_code)]
+    fn tjs2_get_object_typechecks() {
+        let _: tTJSVariant = tjs2_get_object!("Array");
+        let _: tTJSVariant = tjs2_get_object!("Temporal.Now");
+        let _: tTJSVariant = tjs2_get_object!("&Foo.bar");
     }
 
     #[test]

@@ -4,8 +4,12 @@ use std::ops::{Bound, RangeBounds};
 use std::ptr;
 use std::str::FromStr;
 
+mod array_files;
+mod struct_files;
+
 static mut GLOBAL_REF_COUNT_AT_INIT: tjs_int = 0;
 generate_origin_static_block!(b_tree_map, vec_deque);
+generate_origin_static_block_on!("Array", assign);
 
 struct Ranges<T: FromStr = String>(Bound<T>, Bound<T>);
 
@@ -358,6 +362,78 @@ struct VecDeque(std::collections::VecDeque<tTJSVariant>);
 #[Tjs2Class]
 #[tjs(dispatch)]
 impl VecDeque {
+    // Keep same interface as Array
+    #[tjs(return_this)]
+    fn load(&mut self, name: String, modestr: Option<String>) {
+        let modestr = modestr.unwrap_or_default();
+        self.clear();
+        array_files::load(
+            &name,
+            &modestr,
+            &mut self.0,
+            |arr, size| arr.reserve(size as usize),
+            |arr, d| arr.push_back(d),
+        );
+    }
+    #[tjs(rename = "load")]
+    fn load2(name: String, modestr: Option<String>) -> Self {
+        let modestr = modestr.unwrap_or_default();
+        let mut obj = Self::new();
+        array_files::load(
+            &name,
+            &modestr,
+            &mut obj.0,
+            |arr, size| arr.reserve(size as usize),
+            |arr, d| arr.push_back(d),
+        );
+        obj
+    }
+    #[tjs(case = camel)]
+    fn load_struct(
+        name: String,
+        mode: Option<String>,
+        dict_obj: Option<&mut tTJSVariant>,
+    ) -> struct_files::Result<tTJSVariant> {
+        let mode = mode.unwrap_or_default();
+        let mut self_obj = tjs2_get_object!("VecDeque");
+        match dict_obj {
+            Some(obj) if obj.is_object() => {
+                let parser = struct_files::Parser::new(&name, &mode, obj, &mut self_obj)?;
+                parser.parse()
+            }
+            _ => {
+                let mut dict_obj = tjs2_get_object!("Dictionary");
+                let parser = struct_files::Parser::new(&name, &mode, &mut dict_obj, &mut self_obj)?;
+                parser.parse()
+            }
+        }
+    }
+    #[tjs(rename = "loadStruct")]
+    #[inline(always)]
+    fn load_struct2(
+        &mut self,
+        name: String,
+        mode: Option<String>,
+        dict_obj: Option<&mut tTJSVariant>,
+    ) -> struct_files::Result<tTJSVariant> {
+        self.0.clear();
+        Self::load_struct(name, mode, dict_obj)
+    }
+    #[tjs(return_this)]
+    fn save(&self, name: String, mode: Option<String>) {
+        let mode = mode.unwrap_or_default();
+        array_files::save(&name, &mode, self.0.iter())
+    }
+    #[tjs(rename = "count")]
+    fn get_count2(&self) -> i64 {
+        match i64::try_from(self.0.len()) {
+            Ok(i) => i,
+            Err(e) => {
+                throw_exception_message!("VecDeque count exceeds i64::MAX: {}", e);
+            }
+        }
+    }
+
     fn new() -> Self {
         Self(Default::default())
     }
@@ -636,6 +712,138 @@ impl VecDeque {
             }
         }
     }
+
+    #[tjs(object_dispatch = "is_instance_of")]
+    fn object_is_instance_of(
+        &self,
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        classname: *const tjs_char,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() && !classname.is_null() {
+            if unsafe { c_wstr_to_slice(classname) } == tjs_ws!("Array") {
+                return TJS_S_TRUE;
+            }
+            return TJS_S_FALSE;
+        }
+        TJS_E_MEMBERNOTFOUND
+    }
+
+    #[tjs(object_dispatch)]
+    fn class_instance_info(
+        &self,
+        flag: tjs_uint32,
+        num: tjs_uint,
+        value: *mut tTJSVariant,
+    ) -> tjs_error {
+        if flag == TJS_CII_GET as tjs_uint32 && num == 1 {
+            if let Some(value) = unsafe { value.as_mut() } {
+                value.assign(tjs_w!("Array"));
+                return TJS_S_OK;
+            }
+        }
+        TJS_E_FAIL
+    }
+
+    #[tjs(class_dispatch = "is_instance_of")]
+    fn class_is_instance_of(
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        classname: *const tjs_char,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() && !classname.is_null() {
+            if unsafe { c_wstr_to_slice(classname) } == tjs_ws!("Array") {
+                return TJS_S_TRUE;
+            }
+            return TJS_S_FALSE;
+        }
+        TJS_E_MEMBERNOTFOUND
+    }
+}
+
+#[tjs2_function]
+fn array_assign(#[tjs(this)] this: *mut iTJSDispatch2, target: &mut tTJSVariant) {
+    if target.is_object() {
+        let obj = target.as_object_no_add_ref();
+        if !obj.is_null() {
+            let array_id = unsafe { TJSFindNativeClassID(tjs_w!("Array")) };
+            let mut ni: *mut iTJSNativeInstance = ptr::null_mut();
+            let r = unsafe {
+                (*obj).native_instance_support(TJS_NIS_GETINSTANCE as u32, array_id, &mut ni)
+            };
+            if TJS_FAILED(r) {
+                // Add support class which inherited from Array
+                let r = unsafe {
+                    (*obj).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Array"), obj)
+                };
+                if r == TJS_S_TRUE {
+                    let mut count = tTJSVariant::new();
+                    let r = unsafe {
+                        (*obj).prop_get(0, tjs_w!("count"), ptr::null_mut(), &mut count, obj)
+                    };
+                    if TJS_SUCCEEDED(r) {
+                        let c = count.as_integer() as i32;
+                        let r = unsafe {
+                            (*this).func_call(
+                                0,
+                                tjs_w!("clear"),
+                                ptr::null_mut(),
+                                ptr::null_mut(),
+                                0,
+                                ptr::null_mut(),
+                                this,
+                            )
+                        };
+                        if TJS_FAILED(r) {
+                            throw_exception_message!("Failed to clear array: {r}");
+                        }
+                        let mut item = tTJSVariant::new();
+                        for i in 0..c {
+                            let r = unsafe { (*obj).prop_get_by_num(0, i, &mut item, obj) };
+                            if TJS_FAILED(r) {
+                                throw_exception_message!("Failed to get item {i}: {r}");
+                            }
+                            let mut args = [&mut item as *mut _];
+                            let r = unsafe {
+                                (*this).func_call(
+                                    0,
+                                    tjs_w!("add"),
+                                    ptr::null_mut(),
+                                    ptr::null_mut(),
+                                    args.len() as i32,
+                                    args.as_mut_ptr(),
+                                    this,
+                                )
+                            };
+                            if TJS_FAILED(r) {
+                                throw_exception_message!("Failed to add item {i}: {r}");
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let mut args = [target as *mut _];
+    let r = unsafe {
+        (*ORIGIN_ARRAY_ASSIGN).func_call(
+            0,
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            args.len() as i32,
+            args.as_mut_ptr(),
+            this,
+        )
+    };
+    if TJS_FAILED(r) {
+        throw_exception_message!("Failed to call original Array.assign: {r}");
+    }
 }
 
 #[unsafe(export_name = "V2Link")]
@@ -643,7 +851,9 @@ unsafe extern "system-unwind" fn v2_link(exporter: *mut iTVPFunctionExporter) ->
     unsafe { TVPInitImportStub(exporter) };
     let b_tree_map = BTreeMap::create_native_class().1;
     let vec_deque = VecDeque::create_native_class().1;
+    let assign = create_array_assign();
     register_var!(b_tree_map, vec_deque);
+    register_var_on!("Array", case = snake, assign);
     unsafe { GLOBAL_REF_COUNT_AT_INIT = TVPPluginGlobalRefCount };
     0
 }
@@ -655,6 +865,7 @@ unsafe extern "system-unwind" fn v2_unlink() -> i32 {
         return TJS_E_FAIL;
     }
     unregister_var!(b_tree_map, vec_deque);
+    unregister_var_on!("Array", case = snake, assign);
     unsafe { TVPUninitImportStub() };
     0
 }

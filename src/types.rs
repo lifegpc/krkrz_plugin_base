@@ -199,3 +199,92 @@ impl<T: TVPStorageMedia> TVPStorageMediaWrapper<T> {
 pub fn create_tvp_storage_media<T: TVPStorageMedia>(v: T) -> *mut iTVPStorageMedia {
     TVPStorageMediaWrapper::new(v)
 }
+
+pub struct TJSTextReadStream(pub(crate) *mut iTJSTextReadStream);
+
+pub trait TJSTextRead<T> {
+    fn read(&mut self, text: &mut T, size: u32) -> u32;
+}
+
+impl TJSTextRead<ttstr> for TJSTextReadStream {
+    fn read(&mut self, text: &mut ttstr, size: u32) -> u32 {
+        unsafe { ((*(*self.0).vtable_).iTJSTextReadStream_Read)(self.0, text, size) }
+    }
+}
+
+impl TJSTextRead<String> for TJSTextReadStream {
+    fn read(&mut self, text: &mut String, size: u32) -> u32 {
+        let mut p = ttstr::new();
+        let s = self.read(&mut p, size);
+        let slice = unsafe { std::slice::from_raw_parts(p.c_str(), p.length() as usize) };
+        text.clear();
+        text.reserve(slice.len());
+        text.extend(
+            std::char::decode_utf16(slice.iter().copied())
+                .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)),
+        );
+        s
+    }
+}
+
+impl TJSTextReadStream {
+    pub fn read<T>(&mut self, text: &mut T, size: u32) -> u32
+    where
+        Self: TJSTextRead<T>,
+    {
+        TJSTextRead::read(self, text, size)
+    }
+}
+
+impl Drop for TJSTextReadStream {
+    fn drop(&mut self) {
+        unsafe { ((*(*self.0).vtable_).iTJSTextReadStream_Destruct)(self.0) }
+    }
+}
+
+pub struct TJSTextWriteStream(pub(crate) *mut iTJSTextWriteStream);
+
+pub trait TJSTextWrite<T> {
+    fn write(&mut self, text: T);
+}
+
+impl TJSTextWrite<&ttstr> for TJSTextWriteStream {
+    fn write(&mut self, text: &ttstr) {
+        unsafe { ((*(*self.0).vtable_).iTJSTextWriteStream_Write)(self.0, text) }
+    }
+}
+
+impl TJSTextWrite<&str> for TJSTextWriteStream {
+    fn write(&mut self, text: &str) {
+        let s = ttstr::from(text);
+        self.write(&s);
+    }
+}
+
+impl TJSTextWrite<&String> for TJSTextWriteStream {
+    fn write(&mut self, text: &String) {
+        self.write(text.as_str());
+    }
+}
+
+impl TJSTextWriteStream {
+    pub fn write<T>(&mut self, text: T)
+    where
+        Self: TJSTextWrite<T>,
+    {
+        TJSTextWrite::write(self, text)
+    }
+}
+
+impl Drop for TJSTextWriteStream {
+    fn drop(&mut self) {
+        unsafe { ((*(*self.0).vtable_).iTJSTextWriteStream_Destruct)(self.0) }
+    }
+}
+
+impl std::fmt::Write for TJSTextWriteStream {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.write(s);
+        Ok(())
+    }
+}

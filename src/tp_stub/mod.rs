@@ -2687,6 +2687,15 @@ impl tTJSVariant {
         matches!(self.typ(), tTJSVariantType_tvtOctet)
     }
 
+    /// Calls the C wrapper `TJSVariantToExpressionString(out, val)`.
+    pub fn to_expression_string(&self) -> tTJSString {
+        let mut sret = std::mem::MaybeUninit::<tTJSString>::uninit();
+        unsafe {
+            TJSVariantToExpressionString(sret.as_mut_ptr(), self);
+            sret.assume_init()
+        }
+    }
+
     #[allow(non_upper_case_globals)]
     pub fn can_as_integer(&self) -> bool {
         !matches!(

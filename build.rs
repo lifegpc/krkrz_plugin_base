@@ -26,6 +26,7 @@ fn main() {
         .generate_comments(true)
         .allowlist_file(".*tp_stub\\.h")
         .blocklist_function("tTJSDispatch_.*")
+        .blocklist_function(".*_origin")
         .blocklist_type("tTJS(NativeInstance|Dispatch)")
         .derive_default(true)
         .no_default("(tTJS(String|Variant|VariantString|VariantOctet|VariantClosure)|i(TVP|TJS).*)")

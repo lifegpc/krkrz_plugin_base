@@ -1,6 +1,6 @@
 use krkrz_plugin_base::{com::IStreamWrapper, tp_stub::*, *};
 use std::ffi::c_int;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::ptr;
 
 const HEADER: &[u8; 8] = b"KBAD100\0";
@@ -33,6 +33,7 @@ const TYPE_INT64: u8 = 0xD3;
 
 const TYPE_FIX_RAW_MIN: u8 = 0xD4;
 const TYPE_FIX_RAW_MAX: u8 = 0xD9;
+const TYPE_FIX_RAW_LEN: usize = (TYPE_FIX_RAW_MAX - TYPE_FIX_RAW_MIN) as usize;
 const TYPE_RAW16: u8 = 0xDA;
 const TYPE_RAW32: u8 = 0xDB;
 
@@ -43,10 +44,13 @@ const TYPE_MAP32: u8 = 0xDF;
 
 const TYPE_FIX_STRING_MIN: u8 = 0xA0;
 const TYPE_FIX_STRING_MAX: u8 = 0xBF;
+const TYPE_FIX_STRING_LEN: usize = (TYPE_FIX_STRING_MAX - TYPE_FIX_STRING_MIN) as usize;
 const TYPE_FIX_ARRAY_MIN: u8 = 0x90;
 const TYPE_FIX_ARRAY_MAX: u8 = 0x9F;
+const TYPE_FIX_ARRAY_LEN: usize = (TYPE_FIX_ARRAY_MAX - TYPE_FIX_ARRAY_MIN) as usize;
 const TYPE_FIX_MAP_MIN: u8 = 0x80;
 const TYPE_FIX_MAP_MAX: u8 = 0x8F;
+const TYPE_FIX_MAP_LEN: usize = (TYPE_FIX_MAP_MAX - TYPE_FIX_MAP_MIN) as usize;
 
 pub struct Parser {
     stream: BufReader<IStreamWrapper>,
@@ -396,6 +400,637 @@ impl Drop for Parser {
         unsafe {
             (*self.dict).release();
             (*self.array).release();
+        }
+    }
+}
+
+struct CallbackRef<T>(*mut T);
+
+impl<T: TJSDispatch> TJSDispatch for CallbackRef<T> {
+    fn func_call(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        numparams: tjs_int,
+        param: *mut *mut tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { &mut *self.0 }.func_call(flag, membername, hint, result, numparams, param, objthis)
+    }
+}
+
+struct DictCountCollector {
+    count: usize,
+}
+
+impl TJSDispatch for DictCountCollector {
+    fn func_call(
+        &mut self,
+        _flag: tjs_uint32,
+        _membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        numparams: tjs_int,
+        param: *mut *mut tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if numparams < 2 {
+            return TJS_E_BADPARAMCOUNT;
+        }
+        let flags = unsafe { (*(*param.add(1))).as_integer() } as u32;
+        if flags & (TJS_HIDDENMEMBER as u32) == 0 {
+            self.count += 1;
+        }
+        if !result.is_null() {
+            unsafe { (*result).assign(1) };
+        }
+        TJS_S_OK
+    }
+}
+
+struct DictWriteCallback<'a> {
+    dumper: &'a mut BinaryDumper,
+    stack: &'a mut Vec<*mut iTJSDispatch2>,
+    error: Option<Error>,
+}
+
+impl TJSDispatch for DictWriteCallback<'_> {
+    fn func_call(
+        &mut self,
+        _flag: tjs_uint32,
+        _membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        numparams: tjs_int,
+        param: *mut *mut tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if numparams < 3 {
+            return TJS_E_BADPARAMCOUNT;
+        }
+        let flags = unsafe { (*(*param.add(1))).as_integer() } as u32;
+        if flags & (TJS_HIDDENMEMBER as u32) != 0 {
+            if !result.is_null() {
+                unsafe { (*result).assign(1) };
+            }
+            return TJS_S_OK;
+        }
+        let key_var = unsafe { &*(*param) };
+        let key_ptr = key_var.as_string_no_add_ref();
+        let write_res = if key_ptr.is_null() {
+            self.dumper.write_utf16(&[])
+        } else {
+            let key = ttstr::from(key_ptr);
+            self.dumper.write_ttstr(&key)
+        }
+        .and_then(|()| {
+            let value = unsafe { &*(*param.add(2)) };
+            self.dumper.write_variant(value, self.stack)
+        });
+        if let Err(e) = write_res {
+            self.error = Some(e);
+            if !result.is_null() {
+                unsafe { (*result).assign(0) };
+            }
+            return TJS_S_OK;
+        }
+        if !result.is_null() {
+            unsafe { (*result).assign(1) };
+        }
+        TJS_S_OK
+    }
+}
+
+pub struct BinaryDumper {
+    stream: BufWriter<IStreamWrapper>,
+}
+
+fn get_array_count(dsp: *mut iTJSDispatch2) -> Result<tjs_int> {
+    let mut count_var = tTJSVariant::new();
+    let hr = unsafe {
+        (*dsp).prop_get(
+            0,
+            tjs_w!("count"),
+            ptr::null_mut(),
+            &mut count_var,
+            dsp,
+        )
+    };
+    if TJS_FAILED(hr) {
+        return Err(format!("Failed to get array count: {hr}").into());
+    }
+    let count = count_var.as_integer();
+    tjs_int::try_from(count)
+        .ok()
+        .filter(|&c| c >= 0)
+        .ok_or_else(|| "Array count is out of range".into())
+}
+
+impl BinaryDumper {
+    pub fn new(name: &str, modestr: &str) -> Result<Self> {
+        let stream = BufWriter::new(create_binary_stream_for_write(name, modestr)?);
+        Ok(Self { stream })
+    }
+
+    pub fn dump(mut self, obj: *mut iTJSDispatch2) -> Result<()> {
+        self.stream.write_all(HEADER)?;
+        let mut stack = Vec::new();
+        self.write_object(obj, &mut stack)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
+    fn write_object(
+        &mut self,
+        dsp: *mut iTJSDispatch2,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+    ) -> Result<()> {
+        if dsp.is_null() || stack.contains(&dsp) {
+            return self.write_nil();
+        }
+        let is_dict = unsafe {
+            (*dsp).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Dictionary"), dsp)
+        } == TJS_S_TRUE;
+        if is_dict {
+            stack.push(dsp);
+            let res = self.write_dict(dsp, stack);
+            stack.pop();
+            return res;
+        }
+        let is_array = unsafe {
+            (*dsp).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Array"), dsp)
+        } == TJS_S_TRUE;
+        if is_array {
+            stack.push(dsp);
+            let res = self.write_array(dsp, stack);
+            stack.pop();
+            return res;
+        }
+        self.write_nil()
+    }
+
+    fn write_array(
+        &mut self,
+        dsp: *mut iTJSDispatch2,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+    ) -> Result<()> {
+        let count = get_array_count(dsp)?;
+        self.write_start_array(count as usize)?;
+        for i in 0..count {
+            let mut item = tTJSVariant::new();
+            let hr = unsafe { (*dsp).prop_get_by_num(0, i, &mut item, dsp) };
+            if TJS_FAILED(hr) {
+                return Err(format!("Failed to get array element {i}: {hr}").into());
+            }
+            self.write_variant(&item, stack)?;
+        }
+        Ok(())
+    }
+
+    fn write_dict(
+        &mut self,
+        dsp: *mut iTJSDispatch2,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+    ) -> Result<()> {
+        let mut count_collector = DictCountCollector { count: 0 };
+        let count_ptr = &mut count_collector as *mut DictCountCollector;
+        let count_disp = tTJSDispatch::new(CallbackRef(count_ptr));
+        let mut count_closure = tTJSVariantClosure::new(count_disp, ptr::null_mut());
+        let hr = unsafe {
+            (*dsp).enum_members(
+                (TJS_IGNOREPROP | TJS_ENUM_NO_VALUE) as u32,
+                &mut count_closure,
+                dsp,
+            )
+        };
+        unsafe { (*count_disp).release() };
+        if TJS_FAILED(hr) {
+            return Err(format!("Failed to count dictionary members: {hr}").into());
+        }
+        self.write_start_map(count_collector.count)?;
+
+        let mut writer = DictWriteCallback {
+            dumper: self,
+            stack,
+            error: None,
+        };
+        let writer_ptr = &mut writer as *mut DictWriteCallback<'_>;
+        let writer_disp = tTJSDispatch::new(CallbackRef(writer_ptr));
+        let mut writer_closure = tTJSVariantClosure::new(writer_disp, ptr::null_mut());
+        let hr = unsafe { (*dsp).enum_members(TJS_IGNOREPROP as u32, &mut writer_closure, dsp) };
+        unsafe { (*writer_disp).release() };
+        if TJS_FAILED(hr) {
+            return Err(format!("Failed to enumerate dictionary members: {hr}").into());
+        }
+        if let Some(err) = writer.error {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[allow(non_upper_case_globals)]
+    fn write_variant(
+        &mut self,
+        v: &tTJSVariant,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+    ) -> Result<()> {
+        match v.typ() {
+            tTJSVariantType_tvtVoid => {
+                self.stream.write_all(&[TYPE_VOID])?;
+                Ok(())
+            }
+            tTJSVariantType_tvtObject => {
+                let mut v_clone = v.clone();
+                let mut clo = v_clone.as_object_closure2();
+                let dsp = clo.select_object_no_add_ref();
+                self.write_object(dsp, stack)
+            }
+            tTJSVariantType_tvtString => {
+                let ptr = v.as_string_no_add_ref();
+                if ptr.is_null() {
+                    self.write_utf16(&[])
+                } else {
+                    let s = ttstr::from(ptr);
+                    self.write_ttstr(&s)
+                }
+            }
+            tTJSVariantType_tvtOctet => {
+                let oct = v.as_octet_no_add_ref();
+                if oct.is_null() {
+                    self.write_bytes(&[])
+                } else {
+                    let oct = unsafe { &*oct };
+                    let data = oct.get_data();
+                    let len = oct.get_length() as usize;
+                    if data.is_null() || len == 0 {
+                        self.write_bytes(&[])
+                    } else {
+                        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+                        self.write_bytes(slice)
+                    }
+                }
+            }
+            tTJSVariantType_tvtInteger => self.write_integer(v.as_integer()),
+            tTJSVariantType_tvtReal => self.write_double(v.as_real()),
+            _ => Ok(()),
+        }
+    }
+
+    fn write_nil(&mut self) -> Result<()> {
+        self.stream.write_all(&[TYPE_NIL])?;
+        Ok(())
+    }
+
+    fn write_integer(&mut self, b: i64) -> Result<()> {
+        // Match krkrz tTJSBinarySerializer::PutInteger.
+        if b < 0 {
+            if b >= i8::MIN as i64 {
+                self.stream.write_all(&[TYPE_INT8, b as u8])?;
+            } else if b >= i16::MIN as i64 {
+                let v = (b as i16).to_le_bytes();
+                self.stream.write_all(&[TYPE_INT16, v[0], v[1]])?;
+            } else if b >= i32::MIN as i64 {
+                let v = (b as i32).to_le_bytes();
+                self.stream
+                    .write_all(&[TYPE_INT32, v[0], v[1], v[2], v[3]])?;
+            } else {
+                let v = b.to_le_bytes();
+                self.stream.write_all(&[
+                    TYPE_INT64, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                ])?;
+            }
+        } else if b <= TYPE_POSITIVE_FIX_NUM_MAX as i64 {
+            self.stream.write_all(&[b as u8])?;
+        } else if b <= u8::MAX as i64 {
+            self.stream.write_all(&[TYPE_UINT8, b as u8])?;
+        } else if b <= u16::MAX as i64 {
+            let v = (b as u16).to_le_bytes();
+            self.stream.write_all(&[TYPE_UINT16, v[0], v[1]])?;
+        } else if b <= u32::MAX as i64 {
+            let v = (b as u32).to_le_bytes();
+            self.stream
+                .write_all(&[TYPE_UINT32, v[0], v[1], v[2], v[3]])?;
+        } else {
+            let v = (b as u64).to_le_bytes();
+            self.stream.write_all(&[
+                TYPE_UINT64, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn write_double(&mut self, b: f64) -> Result<()> {
+        let v = b.to_le_bytes();
+        self.stream.write_all(&[
+            TYPE_DOUBLE,
+            v[0],
+            v[1],
+            v[2],
+            v[3],
+            v[4],
+            v[5],
+            v[6],
+            v[7],
+        ])?;
+        Ok(())
+    }
+
+    fn write_ttstr(&mut self, s: &ttstr) -> Result<()> {
+        let len = s.length() as usize;
+        if len == 0 {
+            self.write_utf16(&[])
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(s.c_str(), len) };
+            self.write_utf16(slice)
+        }
+    }
+
+    fn write_utf16(&mut self, chars: &[tjs_char]) -> Result<()> {
+        let len = chars.len();
+        if len <= TYPE_FIX_STRING_LEN {
+            self.stream
+                .write_all(&[TYPE_FIX_STRING_MIN + len as u8])?;
+        } else if len <= u8::MAX as usize {
+            self.stream.write_all(&[TYPE_STRING8, len as u8])?;
+        } else if len <= u16::MAX as usize {
+            let v = (len as u16).to_le_bytes();
+            self.stream.write_all(&[TYPE_STRING16, v[0], v[1]])?;
+        } else if len <= u32::MAX as usize {
+            let v = (len as u32).to_le_bytes();
+            self.stream
+                .write_all(&[TYPE_STRING32, v[0], v[1], v[2], v[3]])?;
+        } else {
+            return Err("String length exceeds u32::MAX".into());
+        }
+        for &c in chars {
+            self.stream.write_all(&c.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+        let len = data.len();
+        if len <= TYPE_FIX_RAW_LEN {
+            self.stream.write_all(&[TYPE_FIX_RAW_MIN + len as u8])?;
+        } else if len <= u16::MAX as usize {
+            let v = (len as u16).to_le_bytes();
+            self.stream.write_all(&[TYPE_RAW16, v[0], v[1]])?;
+        } else if len <= u32::MAX as usize {
+            let v = (len as u32).to_le_bytes();
+            self.stream
+                .write_all(&[TYPE_RAW32, v[0], v[1], v[2], v[3]])?;
+        } else {
+            return Err("Octet length exceeds u32::MAX".into());
+        }
+        if len > 0 {
+            self.stream.write_all(data)?;
+        }
+        Ok(())
+    }
+
+    fn write_start_map(&mut self, count: usize) -> Result<()> {
+        if count <= TYPE_FIX_MAP_LEN {
+            self.stream.write_all(&[TYPE_FIX_MAP_MIN + count as u8])?;
+        } else if count <= u16::MAX as usize {
+            let v = (count as u16).to_le_bytes();
+            self.stream.write_all(&[TYPE_MAP16, v[0], v[1]])?;
+        } else if count <= u32::MAX as usize {
+            let v = (count as u32).to_le_bytes();
+            self.stream
+                .write_all(&[TYPE_MAP32, v[0], v[1], v[2], v[3]])?;
+        } else {
+            return Err("Map size exceeds u32::MAX".into());
+        }
+        Ok(())
+    }
+
+    fn write_start_array(&mut self, count: usize) -> Result<()> {
+        if count <= TYPE_FIX_ARRAY_LEN {
+            self.stream
+                .write_all(&[TYPE_FIX_ARRAY_MIN + count as u8])?;
+        } else if count <= u16::MAX as usize {
+            let v = (count as u16).to_le_bytes();
+            self.stream.write_all(&[TYPE_ARRAY16, v[0], v[1]])?;
+        } else if count <= u32::MAX as usize {
+            let v = (count as u32).to_le_bytes();
+            self.stream
+                .write_all(&[TYPE_ARRAY32, v[0], v[1], v[2], v[3]])?;
+        } else {
+            return Err("Array size exceeds u32::MAX".into());
+        }
+        Ok(())
+    }
+}
+
+const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+struct DictTextWriteCallback<'a> {
+    dumper: &'a mut TextDumper,
+    stack: &'a mut Vec<*mut iTJSDispatch2>,
+    indent: &'a mut String,
+    first: bool,
+    error: Option<Error>,
+}
+
+impl TJSDispatch for DictTextWriteCallback<'_> {
+    fn func_call(
+        &mut self,
+        _flag: tjs_uint32,
+        _membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        numparams: tjs_int,
+        param: *mut *mut tTJSVariant,
+        _objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if numparams < 3 {
+            return TJS_E_BADPARAMCOUNT;
+        }
+        let flags = unsafe { (*(*param.add(1))).as_integer() } as u32;
+        if flags & (TJS_HIDDENMEMBER as u32) != 0 {
+            if !result.is_null() {
+                unsafe { (*result).assign(1) };
+            }
+            return TJS_S_OK;
+        }
+        if !self.first {
+            self.dumper.stream.write(",");
+            self.dumper.stream.write(NEWLINE);
+        }
+        self.first = false;
+
+        self.dumper.stream.write(self.indent.as_str());
+        self.dumper.stream.write("\"");
+        let key_var = unsafe { &*(*param) };
+        let key = ttstr::from(key_var);
+        let mut escaped = ttstr::new();
+        key.escape_c(&mut escaped);
+        self.dumper.stream.write(&escaped);
+        self.dumper.stream.write("\" => ");
+
+        let value = unsafe { &*(*param.add(2)) };
+        if let Err(e) = self.dumper.write_variant(value, self.stack, self.indent) {
+            self.error = Some(e);
+            if !result.is_null() {
+                unsafe { (*result).assign(0) };
+            }
+            return TJS_S_OK;
+        }
+        if !result.is_null() {
+            unsafe { (*result).assign(1) };
+        }
+        TJS_S_OK
+    }
+}
+
+pub struct TextDumper {
+    stream: types::TJSTextWriteStream,
+}
+
+impl TextDumper {
+    pub fn new(name: &str, modestr: &str) -> Self {
+        Self {
+            stream: create_text_stream_for_write(name, modestr),
+        }
+    }
+
+    pub fn dump(mut self, obj: *mut iTJSDispatch2) -> Result<()> {
+        let mut stack = Vec::new();
+        let mut indent = String::new();
+        self.write_object(obj, &mut stack, &mut indent)
+    }
+
+    fn write_object(
+        &mut self,
+        dsp: *mut iTJSDispatch2,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+        indent: &mut String,
+    ) -> Result<()> {
+        if dsp.is_null() {
+            self.stream.write("null");
+            return Ok(());
+        }
+        if stack.contains(&dsp) {
+            self.stream.write("null /* object recursion detected */");
+            return Ok(());
+        }
+        let is_dict = unsafe {
+            (*dsp).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Dictionary"), dsp)
+        } == TJS_S_TRUE;
+        if is_dict {
+            stack.push(dsp);
+            let res = self.write_dict(dsp, stack, indent);
+            stack.pop();
+            return res;
+        }
+        let is_array = unsafe {
+            (*dsp).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Array"), dsp)
+        } == TJS_S_TRUE;
+        if is_array {
+            stack.push(dsp);
+            let res = self.write_array(dsp, stack, indent);
+            stack.pop();
+            return res;
+        }
+        self.stream.write("null /* (object) \"");
+        let val = tTJSVariant::from((dsp, dsp));
+        let s = ttstr::from(&val);
+        let mut escaped = ttstr::new();
+        s.escape_c(&mut escaped);
+        self.stream.write(&escaped);
+        self.stream.write("\" */");
+        Ok(())
+    }
+
+    fn write_array(
+        &mut self,
+        dsp: *mut iTJSDispatch2,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+        indent: &mut String,
+    ) -> Result<()> {
+        let count = get_array_count(dsp)?;
+        self.stream.write("(const) [");
+        self.stream.write(NEWLINE);
+        indent.push(' ');
+        for i in 0..count {
+            self.stream.write(indent.as_str());
+            let mut item = tTJSVariant::new();
+            let hr = unsafe { (*dsp).prop_get_by_num(0, i, &mut item, dsp) };
+            if TJS_FAILED(hr) {
+                indent.pop();
+                return Err(format!("Failed to get array element {i}: {hr}").into());
+            }
+            if let Err(e) = self.write_variant(&item, stack, indent) {
+                indent.pop();
+                return Err(e);
+            }
+            if i + 1 != count {
+                self.stream.write(",");
+            }
+            self.stream.write(NEWLINE);
+        }
+        indent.pop();
+        self.stream.write(indent.as_str());
+        self.stream.write("]");
+        Ok(())
+    }
+
+    fn write_dict(
+        &mut self,
+        dsp: *mut iTJSDispatch2,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+        indent: &mut String,
+    ) -> Result<()> {
+        self.stream.write("(const) %[");
+        self.stream.write(NEWLINE);
+        indent.push(' ');
+
+        let mut writer = DictTextWriteCallback {
+            dumper: self,
+            stack,
+            indent,
+            first: true,
+            error: None,
+        };
+        let writer_ptr = &mut writer as *mut DictTextWriteCallback<'_>;
+        let writer_disp = tTJSDispatch::new(CallbackRef(writer_ptr));
+        let mut writer_closure = tTJSVariantClosure::new(writer_disp, ptr::null_mut());
+        let hr = unsafe { (*dsp).enum_members(TJS_IGNOREPROP as u32, &mut writer_closure, dsp) };
+        unsafe { (*writer_disp).release() };
+        let first = writer.first;
+        let err = writer.error;
+
+        indent.pop();
+        if TJS_FAILED(hr) {
+            return Err(format!("Failed to enumerate dictionary members: {hr}").into());
+        }
+        if let Some(err) = err {
+            return Err(err);
+        }
+        if !first {
+            self.stream.write(NEWLINE);
+        }
+        self.stream.write(indent.as_str());
+        self.stream.write("]");
+        Ok(())
+    }
+
+    fn write_variant(
+        &mut self,
+        v: &tTJSVariant,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+        indent: &mut String,
+    ) -> Result<()> {
+        if v.is_object() {
+            let mut v_clone = v.clone();
+            let mut clo = v_clone.as_object_closure2();
+            self.write_object(clo.select_object_no_add_ref(), stack, indent)
+        } else {
+            let expr = v.to_expression_string();
+            self.stream.write(&expr);
+            Ok(())
         }
     }
 }

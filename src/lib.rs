@@ -345,6 +345,43 @@ pub fn create_binary_stream_for_read(
     Ok(stream)
 }
 
+#[cfg(feature = "com")]
+pub fn create_binary_stream_for_write(
+    name: &str,
+    modestr: &str,
+) -> std::io::Result<com::IStreamWrapper> {
+    use std::io::{Seek, SeekFrom};
+    let mut off = None;
+    let flags = if let Some(ofs) = modestr.find('o') {
+        let digit_chars: Vec<_> = modestr.as_bytes()[ofs + 1..]
+            .iter()
+            .take_while(|&&ch| ch.is_ascii_digit())
+            .map(|&ch| (ch - b'0') as u64)
+            .collect();
+        let mut offset = 0u64;
+        for digit in digit_chars {
+            offset = offset.saturating_mul(10).saturating_add(digit);
+        }
+        off = Some(offset);
+        TJS_BS_UPDATE
+    } else {
+        TJS_BS_WRITE
+    };
+    let mut stream = com::IStreamWrapper(match create_istream(name, flags as u32) {
+        Some(s) => s,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Failed to open file: {name}"),
+            ));
+        }
+    });
+    if let Some(offset) = off {
+        stream.seek(SeekFrom::Start(offset))?;
+    }
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

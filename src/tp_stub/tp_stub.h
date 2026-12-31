@@ -6481,7 +6481,8 @@ tTJSVariantString * TJSAppendVariantString(tTJSVariantString * str , const tTJSV
 tTJSVariantString * TJSFormatString(const tjs_char * format , tjs_uint numparams , tTJSVariant * * params);
 const tjs_char * TJSVariantTypeToTypeString(tTJSVariantType type);
 tTJSString TJSVariantToReadableString(const tTJSVariant & val , tjs_int maxlen = 512);
-tTJSString TJSVariantToExpressionString(const tTJSVariant & val);
+tTJSString TJSVariantToExpressionString_origin(const tTJSVariant & val);
+extern "C" void TJSVariantToExpressionString(tTJSString* out, const tTJSVariant* val);
 void * TJSAlignedAlloc(tjs_uint bytes , tjs_uint align_bits);
 void TJSAlignedDealloc(void * ptr);
 tjs_uint32 TJSGetFPClass(tjs_real r);

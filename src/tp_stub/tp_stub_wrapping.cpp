@@ -230,7 +230,7 @@ tTJSString TJSVariantToReadableString(const tTJSVariant & val , tjs_int maxlen)
 	typedef tTJSString (__stdcall * __functype)(const tTJSVariant &, tjs_int);
 	return ((__functype)(TVPImportFuncPtr040a0ecf46963e094ee8ec32ab3f1962))(val, maxlen);
 }
-tTJSString TJSVariantToExpressionString(const tTJSVariant & val)
+tTJSString TJSVariantToExpressionString_origin(const tTJSVariant & val)
 {
 	if(!TVPImportFuncPtr525c529dc687b5d86424d775d00bdfce)
 	{
@@ -4569,4 +4569,8 @@ void TVPUnregisterDSVideoCodec(const ttstr & name , void * guid , tTVPCreateDSFi
 	}
 	typedef void (__stdcall * __functype)(const ttstr &, void *, tTVPCreateDSFilter , tTVPCreateDSFilter , tTVPCreateDSFilter , void *);
 	((__functype)(TVPImportFuncPtr6cc8a24cc7ce23179d1d4ccab7a8c97b))(name, guid, splitter, video, audio, formatdata);
+}
+
+extern "C" void TJSVariantToExpressionString(tTJSString* out, const tTJSVariant* val) {
+    new (out) tTJSString(TJSVariantToExpressionString_origin(*val));
 }

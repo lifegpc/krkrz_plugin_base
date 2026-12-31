@@ -9,7 +9,7 @@ mod struct_files;
 
 static mut GLOBAL_REF_COUNT_AT_INIT: tjs_int = 0;
 generate_origin_static_block!(b_tree_map, vec_deque);
-generate_origin_static_block_on!("Array", assign);
+generate_origin_static_block_on!("Array", assign, save_struct);
 
 struct Ranges<T: FromStr = String>(Bound<T>, Bound<T>);
 
@@ -424,6 +424,16 @@ impl VecDeque {
         let mode = mode.unwrap_or_default();
         array_files::save(&name, &mode, self.0.iter())
     }
+    #[tjs(case = camel, return_this)]
+    fn save_struct(
+        &self,
+        #[tjs(this)] this: *mut iTJSDispatch2,
+        name: String,
+        modestr: Option<String>,
+    ) {
+        save_struct_to(this, &name, modestr);
+    }
+
     #[tjs(rename = "count")]
     fn get_count2(&self) -> i64 {
         match i64::try_from(self.0.len()) {
@@ -846,14 +856,37 @@ fn array_assign(#[tjs(this)] this: *mut iTJSDispatch2, target: &mut tTJSVariant)
     }
 }
 
+fn save_struct_to(this: *mut iTJSDispatch2, name: &str, modestr: Option<String>) {
+    let modestr = modestr.unwrap_or_default();
+    let res = if modestr.contains('b') {
+        struct_files::BinaryDumper::new(name, &modestr).and_then(|d| d.dump(this))
+    } else {
+        struct_files::TextDumper::new(name, &modestr).dump(this)
+    };
+    if let Err(e) = res {
+        throw_exception_message!("Failed to save struct to {name}: {e}");
+    }
+}
+
+#[tjs2_function]
+#[tjs(return_this)]
+fn array_save_struct(
+    #[tjs(this)] this: *mut iTJSDispatch2,
+    name: String,
+    modestr: Option<String>,
+) {
+    save_struct_to(this, &name, modestr);
+}
+
 #[unsafe(export_name = "V2Link")]
 unsafe extern "system-unwind" fn v2_link(exporter: *mut iTVPFunctionExporter) -> i32 {
     unsafe { TVPInitImportStub(exporter) };
     let b_tree_map = BTreeMap::create_native_class().1;
     let vec_deque = VecDeque::create_native_class().1;
     let assign = create_array_assign();
+    let save_struct = create_array_save_struct();
     register_var!(b_tree_map, vec_deque);
-    register_var_on!("Array", case = snake, assign);
+    register_var_on!("Array", case = camel, assign, save_struct);
     unsafe { GLOBAL_REF_COUNT_AT_INIT = TVPPluginGlobalRefCount };
     0
 }
@@ -865,7 +898,7 @@ unsafe extern "system-unwind" fn v2_unlink() -> i32 {
         return TJS_E_FAIL;
     }
     unregister_var!(b_tree_map, vec_deque);
-    unregister_var_on!("Array", case = snake, assign);
+    unregister_var_on!("Array", case = camel, assign, save_struct);
     unsafe { TVPUninitImportStub() };
     0
 }

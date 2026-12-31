@@ -4574,3 +4574,87 @@ void TVPUnregisterDSVideoCodec(const ttstr & name , void * guid , tTVPCreateDSFi
 extern "C" void TJSVariantToExpressionString(tTJSString* out, const tTJSVariant* val) {
     new (out) tTJSString(TJSVariantToExpressionString_origin(*val));
 }
+
+// C ABI wrappers for C++ functions/operators returning non-trivial structs by value.
+extern "C" void tTJSString_add_str(tTJSString* out, const tTJSString* lhs, const tTJSString* rhs) {
+    new (out) tTJSString(*lhs + *rhs);
+}
+extern "C" void tTJSString_add_cstr(tTJSString* out, const tTJSString* lhs, const tjs_char* rhs) {
+    new (out) tTJSString(*lhs + rhs);
+}
+extern "C" void tTJSString_add_char(tTJSString* out, const tTJSString* lhs, tjs_char rhs) {
+    new (out) tTJSString(*lhs + rhs);
+}
+
+extern "C" void tTJSVariant_logical_or(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs || *rhs);
+}
+extern "C" void tTJSVariant_logical_and(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs && *rhs);
+}
+extern "C" void tTJSVariant_equal(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs == *rhs);
+}
+extern "C" void tTJSVariant_not_equal(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs != *rhs);
+}
+extern "C" void tTJSVariant_less(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs < *rhs);
+}
+extern "C" void tTJSVariant_greater(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs > *rhs);
+}
+extern "C" void tTJSVariant_less_equal(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs <= *rhs);
+}
+extern "C" void tTJSVariant_greater_equal(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs >= *rhs);
+}
+extern "C" void tTJSVariant_rbitshift(tTJSVariant* out, const tTJSVariant* lhs, tjs_int count) {
+    new (out) tTJSVariant(lhs->rbitshift(count));
+}
+extern "C" void tTJSVariant_idiv(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(lhs->idiv(*rhs));
+}
+extern "C" void tTJSVariant_unary_plus(tTJSVariant* out, const tTJSVariant* val) {
+    new (out) tTJSVariant(+(*val));
+}
+extern "C" void tTJSVariant_bit_not(tTJSVariant* out, const tTJSVariant* val) {
+    new (out) tTJSVariant(~(*val));
+}
+extern "C" void tTJSVariant_bitor(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs | *rhs);
+}
+extern "C" void tTJSVariant_bitxor(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs ^ *rhs);
+}
+extern "C" void tTJSVariant_bitand(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs & *rhs);
+}
+extern "C" void tTJSVariant_shr(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs >> *rhs);
+}
+extern "C" void tTJSVariant_shl(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs << *rhs);
+}
+extern "C" void tTJSVariant_rem(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs % *rhs);
+}
+extern "C" void tTJSVariant_div(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs / *rhs);
+}
+extern "C" void tTJSVariant_mul(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs * *rhs);
+}
+extern "C" void tTJSVariant_sub(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs - *rhs);
+}
+extern "C" void tTJSVariant_add(tTJSVariant* out, const tTJSVariant* lhs, const tTJSVariant* rhs) {
+    new (out) tTJSVariant(*lhs + *rhs);
+}
+extern "C" void tTJSVariant_not(tTJSVariant* out, const tTJSVariant* val) {
+    new (out) tTJSVariant(!(*val));
+}
+extern "C" void tTJSVariant_neg(tTJSVariant* out, const tTJSVariant* val) {
+    new (out) tTJSVariant(-(*val));
+}

@@ -873,19 +873,85 @@ impl PartialOrd<tTJSString> for tTJSString {
     }
 }
 
+unsafe extern "C-unwind" {
+    fn tTJSString_add_str(out: *mut tTJSString, lhs: *const tTJSString, rhs: *const tTJSString);
+    fn tTJSString_add_cstr(out: *mut tTJSString, lhs: *const tTJSString, rhs: *const tjs_char);
+    fn tTJSString_add_char(out: *mut tTJSString, lhs: *const tTJSString, rhs: tjs_char);
+
+    fn tTJSVariant_logical_or(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_logical_and(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_equal(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_not_equal(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_less(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_greater(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_less_equal(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_greater_equal(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_rbitshift(out: *mut tTJSVariant, lhs: *const tTJSVariant, count: tjs_int);
+    fn tTJSVariant_idiv(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_unary_plus(out: *mut tTJSVariant, val: *const tTJSVariant);
+    fn tTJSVariant_bit_not(out: *mut tTJSVariant, val: *const tTJSVariant);
+    fn tTJSVariant_bitor(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_bitxor(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_bitand(
+        out: *mut tTJSVariant,
+        lhs: *const tTJSVariant,
+        rhs: *const tTJSVariant,
+    );
+    fn tTJSVariant_shr(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_shl(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_rem(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_div(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_mul(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_sub(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_add(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_not(out: *mut tTJSVariant, val: *const tTJSVariant);
+    fn tTJSVariant_neg(out: *mut tTJSVariant, val: *const tTJSVariant);
+}
+
 impl Add<&tTJSString> for &tTJSString {
     type Output = tTJSString;
     fn add(self, rhs: &tTJSString) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(s: *const tTJSString, *const tTJSString) -> tTJSString;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr236e007b32bc2631b5f6dc1eda6be0a9,
-                "tTJSString tTJSString::operator +(const tTJSString &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSString>::uninit();
+        unsafe {
+            tTJSString_add_str(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
@@ -899,15 +965,11 @@ impl Add<&tTJSString> for tTJSString {
 impl Add<*const tjs_char> for &tTJSString {
     type Output = tTJSString;
     fn add(self, rhs: *const tjs_char) -> Self::Output {
-        type Type = extern "system-unwind" fn(s: *const tTJSString, *const tjs_char) -> tTJSString;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtrcfbb9809e0e6d954b2652856e935ced9,
-                "tTJSString tTJSString::operator +(const tjs_char *) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSString>::uninit();
+        unsafe {
+            tTJSString_add_cstr(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
@@ -950,15 +1012,11 @@ impl Add<&str> for tTJSString {
 impl Add<tjs_char> for &tTJSString {
     type Output = tTJSString;
     fn add(self, rhs: tjs_char) -> Self::Output {
-        type Type = extern "system-unwind" fn(s: *const tTJSString, tjs_char) -> tTJSString;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr60ee96ae4a7704340bef20fb35ba6ade,
-                "tTJSString tTJSString::operator +(tjs_char) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSString>::uninit();
+        unsafe {
+            tTJSString_add_char(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
@@ -2505,156 +2563,99 @@ impl tTJSVariant {
     }
 
     pub fn logical_or(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtrfb6573df5887c2020ae58136f8342ed4,
-                "tTJSVariant tTJSVariant::operator ||(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_logical_or(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn logical_and(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr86c67d2197c46824ab10f59e568ad13a,
-                "tTJSVariant tTJSVariant::operator &&(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_logical_and(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn equal(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr5d91cff3b2a26ff7c0543e0f6d737117,
-                "tTJSVariant tTJSVariant::operator ==(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_equal(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn not_equal(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr9996100acc7705cb2b0c904d6bad4401,
-                "tTJSVariant tTJSVariant::operator !=(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_not_equal(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn less(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtref1dedc2cb58dc4e1afc14238b6fc518,
-                "tTJSVariant tTJSVariant::operator <(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_less(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn greater(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtrf18397fe81c043ba2346e31b359f6a73,
-                "tTJSVariant tTJSVariant::operator >(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_greater(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn less_equal(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr2ee45ad60b0c06a8d0feebc3a6aad9e7,
-                "tTJSVariant tTJSVariant::operator <=(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_less_equal(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn greater_equal(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr44500491c57e17032951fe6ed268ff1d,
-                "tTJSVariant tTJSVariant::operator >=(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_greater_equal(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn rbit_shift(&self, count: tjs_int) -> tTJSVariant {
-        type Type = extern "system-unwind" fn(*const tTJSVariant, tjs_int) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr04233bc4f7d4df92c260d23110320afe,
-                "tTJSVariant tTJSVariant::rbitshift(tjs_int) const\0",
-                Type
-            )
-        };
-        ptr(self, count)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_rbitshift(out.as_mut_ptr(), self, count);
+            out.assume_init()
+        }
     }
 
     pub fn idiv(&self, rhs: &tTJSVariant) -> tTJSVariant {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr02164e6fb4c925843ac774ec1e4c6e5d,
-                "tTJSVariant tTJSVariant::idiv(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_idiv(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 
     pub fn unary_plus(&self) -> tTJSVariant {
-        type Type = extern "system-unwind" fn(*const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtrba7ff7b0b4192bd2cc7f49c7b688ad57,
-                "tTJSVariant tTJSVariant::operator +() const\0",
-                Type
-            )
-        };
-        ptr(self)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_unary_plus(out.as_mut_ptr(), self);
+            out.assume_init()
+        }
     }
 
     pub fn bit_not(&self) -> tTJSVariant {
-        type Type = extern "system-unwind" fn(*const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr9d0edd8f51f155767301017bd3d256da,
-                "tTJSVariant tTJSVariant::operator ~() const\0",
-                Type
-            )
-        };
-        ptr(self)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_bit_not(out.as_mut_ptr(), self);
+            out.assume_init()
+        }
     }
 
     #[allow(non_upper_case_globals)]
@@ -3498,160 +3499,110 @@ impl AddAssign<&tTJSVariant> for tTJSVariant {
 impl BitOr<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn bitor(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr263a0c5b335b2c4d5bc1f55b51b8315e,
-                "tTJSVariant tTJSVariant::operator |(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_bitor(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl BitXor<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn bitxor(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr975c1099e57ab67122ddef0f44fd7dd5,
-                "tTJSVariant tTJSVariant::operator ^(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_bitxor(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl BitAnd<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn bitand(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr04493e5237a7ca97afd391cb7e831ba0,
-                "tTJSVariant tTJSVariant::operator &(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_bitand(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl Shr<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn shr(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr056f5d278c75750df792bf8b081fbf7d,
-                "tTJSVariant tTJSVariant::operator >>(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_shr(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl Shl<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn shl(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtrcdc475c4419e77c22508e337428c4074,
-                "tTJSVariant tTJSVariant::operator <<(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_shl(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl Rem<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn rem(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr06bacb2910308a47bbe27ff7efa1226d,
-                "tTJSVariant tTJSVariant::operator %(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_rem(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl Div<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn div(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr521e053199a4aeb4e0f24d9f4a6cc682,
-                "tTJSVariant tTJSVariant::operator /(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_div(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl Mul<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn mul(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr5110cbbcddbd9688281ee5418e3f9023,
-                "tTJSVariant tTJSVariant::operator *(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_mul(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl Sub<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn sub(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr8f744c5aa8df5471939b960bc759f12b,
-                "tTJSVariant tTJSVariant::operator -(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_sub(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
 impl Add<&tTJSVariant> for &tTJSVariant {
     type Output = tTJSVariant;
     fn add(self, rhs: &tTJSVariant) -> Self::Output {
-        type Type =
-            extern "system-unwind" fn(*const tTJSVariant, *const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr114a781ed71edace31abb352a2671f41,
-                "tTJSVariant tTJSVariant::operator +(const tTJSVariant &) const\0",
-                Type
-            )
-        };
-        ptr(self, rhs)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_add(out.as_mut_ptr(), self, rhs);
+            out.assume_init()
+        }
     }
 }
 
@@ -3659,30 +3610,22 @@ impl Not for &tTJSVariant {
     type Output = tTJSVariant;
     /// This is map to logical not. If you want to bit not. Call [`bit_not`](tTJSVariant::bit_not) instead.
     fn not(self) -> Self::Output {
-        type Type = extern "system-unwind" fn(*const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr1db54b61f00bf931452218c4a39e79ef,
-                "tTJSVariant tTJSVariant::operator !() const\0",
-                Type
-            )
-        };
-        ptr(self)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_not(out.as_mut_ptr(), self);
+            out.assume_init()
+        }
     }
 }
 
 impl Neg for &tTJSVariant {
     type Output = tTJSVariant;
     fn neg(self) -> Self::Output {
-        type Type = extern "system-unwind" fn(*const tTJSVariant) -> tTJSVariant;
-        let ptr = unsafe {
-            import_func!(
-                TVPImportFuncPtr7773ac921bb82c85de3be69ef86265fd,
-                "tTJSVariant tTJSVariant::operator -() const\0",
-                Type
-            )
-        };
-        ptr(self)
+        let mut out = std::mem::MaybeUninit::<tTJSVariant>::uninit();
+        unsafe {
+            tTJSVariant_neg(out.as_mut_ptr(), self);
+            out.assume_init()
+        }
     }
 }
 

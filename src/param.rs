@@ -26,7 +26,7 @@ impl<'a> TjsParam<'a> for String {
         if param.is_string() {
             let s = param.as_string_no_add_ref();
             if s.is_null() {
-                return Err(TypeError("string"));
+                return Ok(String::new());
             }
             let ss = ttstr::from(s);
             Ok(ss.to_string())
@@ -143,7 +143,7 @@ impl<'a> TjsParam<'a> for ttstr {
         if param.is_string() {
             let s = param.as_string_no_add_ref();
             if s.is_null() {
-                return Err(TypeError("string"));
+                return Ok(ttstr::new());
             }
             let ss = ttstr::from(s);
             Ok(ss)
@@ -229,6 +229,26 @@ where
             Ok(result)
         } else {
             Err(TypeError("array").into())
+        }
+    }
+}
+
+impl<'a> TjsParam<'a> for bool {
+    type Error = TypeError;
+    fn to_param(param: &'a mut tTJSVariant) -> Result<Self, Self::Error> {
+        #[allow(non_upper_case_globals)]
+        match param.typ() {
+            tTJSVariantType_tvtVoid => Ok(false),
+            tTJSVariantType_tvtObject => {
+                Ok(unsafe { !param._base.__bindgen_anon_1.Object.Object.is_null() })
+            }
+            tTJSVariantType_tvtString => Ok(param.as_integer() != 0),
+            tTJSVariantType_tvtOctet => {
+                Ok(unsafe { !param._base.__bindgen_anon_1.Octet.is_null() })
+            }
+            tTJSVariantType_tvtInteger => Ok(unsafe { param._base.__bindgen_anon_1.Integer != 0 }),
+            tTJSVariantType_tvtReal => Ok(param.as_real() != 0.0),
+            _ => Err(TypeError("unknown type")),
         }
     }
 }

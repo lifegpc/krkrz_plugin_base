@@ -8,6 +8,9 @@ mod array_files;
 mod struct_files;
 
 static mut GLOBAL_REF_COUNT_AT_INIT: tjs_int = 0;
+static mut ARRAY_CLASS: Option<tTJSVariant> = None;
+static mut DICT_CLASS: Option<tTJSVariant> = None;
+static mut VEC_DEQUE_CLASS: Option<tTJSVariant> = None;
 generate_origin_static_block!(b_tree_map, vec_deque);
 generate_origin_static_block_on!("Array", assign, save_struct);
 
@@ -357,6 +360,180 @@ impl BTreeMap {
     }
 }
 
+thread_local! {
+    static SPLIT_HOOK_CALLBACK: std::cell::Cell<Option<*mut (dyn FnMut(usize, tTJSVariant) + 'static)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+unsafe extern "C-unwind" fn hook_prop_set_by_num(
+    _this: *mut iTJSDispatch2,
+    _flag: tjs_uint32,
+    num: tjs_int,
+    param: *const tTJSVariant,
+    _objthis: *mut iTJSDispatch2,
+) -> tjs_error {
+    let Ok(index) = usize::try_from(num) else {
+        return TJS_E_MEMBERNOTFOUND;
+    };
+    let Some(cb) = SPLIT_HOOK_CALLBACK.with(|c| c.get()) else {
+        return TJS_E_FAIL;
+    };
+    let val = if param.is_null() {
+        tTJSVariant::new()
+    } else {
+        tTJSVariant::from(unsafe { &*param })
+    };
+    unsafe { (*cb)(index, val) };
+    TJS_S_OK
+}
+
+struct VtableGuard {
+    array: *mut iTJSDispatch2,
+    orig_vtable: *const iTJSDispatch2__bindgen_vtable,
+    prev_callback: Option<*mut (dyn FnMut(usize, tTJSVariant) + 'static)>,
+    _patched_vtable: Box<iTJSDispatch2__bindgen_vtable>,
+}
+
+impl Drop for VtableGuard {
+    fn drop(&mut self) {
+        SPLIT_HOOK_CALLBACK.with(|c| c.set(self.prev_callback));
+        unsafe { (*self.array).vtable_ = self.orig_vtable };
+    }
+}
+
+fn split_with_regexp(
+    pattern: &mut tTJSVariant,
+    string: &ttstr,
+    purgeempty: bool,
+    mut on_set_by_num: impl FnMut(usize, tTJSVariant),
+) {
+    let array_cls_ptr = unsafe {
+        (*ptr::addr_of!(ARRAY_CLASS))
+            .as_ref()
+            .expect("Array class is not initialized")
+            .as_object_no_add_ref()
+    };
+    let mut real_array: *mut iTJSDispatch2 = ptr::null_mut();
+    let hr = unsafe {
+        (*array_cls_ptr).create_new(
+            0,
+            ptr::null(),
+            ptr::null_mut(),
+            &mut real_array,
+            0,
+            ptr::null_mut(),
+            array_cls_ptr,
+        )
+    };
+    if TJS_FAILED(hr) || real_array.is_null() {
+        throw_exception_message!("Failed to create Array instance: {hr}");
+    }
+    let real_array_var = tTJSVariant::from(real_array);
+    unsafe { (*real_array).release() };
+    let real_array = real_array_var.as_object_no_add_ref();
+
+    let orig_vtable = unsafe { (*real_array).vtable_ };
+    let mut patched_vtable = Box::new(unsafe { ptr::read(orig_vtable) });
+    patched_vtable.iTJSDispatch2_PropSetByNum = hook_prop_set_by_num;
+    let patched_ptr: *const iTJSDispatch2__bindgen_vtable = &*patched_vtable;
+
+    let callback_ref: &mut dyn FnMut(usize, tTJSVariant) = &mut on_set_by_num;
+    let callback_ptr: *mut (dyn FnMut(usize, tTJSVariant) + 'static) =
+        unsafe { std::mem::transmute(callback_ref as *mut dyn FnMut(usize, tTJSVariant)) };
+    let prev_callback = SPLIT_HOOK_CALLBACK.with(|c| c.replace(Some(callback_ptr)));
+    unsafe { (*real_array).vtable_ = patched_ptr };
+    let _guard = VtableGuard {
+        array: real_array,
+        orig_vtable,
+        prev_callback,
+        _patched_vtable: patched_vtable,
+    };
+
+    let mut string_var = tTJSVariant::from(string);
+    let mut reserved = tTJSVariant::new();
+    let mut purge_var = tTJSVariant::from(purgeempty as i32);
+    let mut args = [
+        pattern as *mut _,
+        &mut string_var as *mut _,
+        &mut reserved as *mut _,
+        &mut purge_var as *mut _,
+    ];
+    let hr = unsafe {
+        (*real_array).func_call(
+            0,
+            tjs_w!("split"),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            args.len() as i32,
+            args.as_mut_ptr(),
+            real_array,
+        )
+    };
+    if TJS_FAILED(hr) {
+        throw_exception_message!("Failed to call Array.split: {hr}");
+    }
+}
+
+fn array_split<C>(
+    ctx: &mut C,
+    pattern: &mut tTJSVariant,
+    string: &ttstr,
+    purgeempty: bool,
+    mut clear: impl FnMut(&mut C),
+    mut set_at: impl FnMut(&mut C, usize, tTJSVariant),
+    mut push: impl FnMut(&mut C, tTJSVariant),
+) {
+    clear(ctx);
+    if pattern.is_object() {
+        let obj = pattern.as_object_no_add_ref();
+        if !obj.is_null() {
+            let classid = unsafe { TJSFindNativeClassID(tjs_w!("RegExp")) };
+            let mut ni: *mut iTJSNativeInstance = ptr::null_mut();
+            let r = unsafe {
+                (*obj).native_instance_support(TJS_NIS_GETINSTANCE as u32, classid, &mut ni)
+            };
+            if TJS_SUCCEEDED(r) {
+                split_with_regexp(pattern, string, purgeempty, |index, value| {
+                    set_at(ctx, index, value);
+                });
+                return;
+            }
+        }
+    }
+
+    let delim = ttstr::from(&*pattern);
+    let s_len = string.length() as usize;
+    let delim_len = delim.length() as usize;
+    let s_slice = if s_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(string.c_str(), s_len) }
+    };
+    let delim_slice = if delim_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(delim.c_str(), delim_len) }
+    };
+
+    let mut start = 0usize;
+    for (i, ch) in s_slice.iter().enumerate() {
+        if delim_slice.contains(ch) {
+            if !purgeempty || i != start {
+                let part = ttstr::from((s_slice[start..].as_ptr(), (i - start) as std::ffi::c_int));
+                push(ctx, tTJSVariant::from(&part));
+            }
+            start = i + 1;
+        }
+    }
+    if !purgeempty || s_slice.len() != start {
+        let part = ttstr::from((
+            s_slice[start..].as_ptr(),
+            (s_slice.len() - start) as std::ffi::c_int,
+        ));
+        push(ctx, tTJSVariant::from(&part));
+    }
+}
+
 struct VecDeque(std::collections::VecDeque<tTJSVariant>);
 
 #[Tjs2Class]
@@ -395,14 +572,24 @@ impl VecDeque {
         dict_obj: Option<&mut tTJSVariant>,
     ) -> struct_files::Result<tTJSVariant> {
         let mode = mode.unwrap_or_default();
-        let mut self_obj = tjs2_get_object!("VecDeque");
+        let mut self_obj = unsafe {
+            (*ptr::addr_of!(VEC_DEQUE_CLASS))
+                .as_ref()
+                .expect("VecDeque class is not initialized")
+                .clone()
+        };
         match dict_obj {
             Some(obj) if obj.is_object() => {
                 let parser = struct_files::Parser::new(&name, &mode, obj, &mut self_obj)?;
                 parser.parse()
             }
             _ => {
-                let mut dict_obj = tjs2_get_object!("Dictionary");
+                let mut dict_obj = unsafe {
+                    (*ptr::addr_of!(DICT_CLASS))
+                        .as_ref()
+                        .expect("Dictionary class is not initialized")
+                        .clone()
+                };
                 let parser = struct_files::Parser::new(&name, &mode, &mut dict_obj, &mut self_obj)?;
                 parser.parse()
             }
@@ -432,6 +619,33 @@ impl VecDeque {
         modestr: Option<String>,
     ) {
         save_struct_to(this, &name, modestr);
+    }
+    #[tjs(return_this)]
+    fn split(
+        &mut self,
+        pattern: &mut tTJSVariant,
+        string: ttstr,
+        _reserved: Option<&mut tTJSVariant>,
+        purgeempty: Option<bool>,
+    ) {
+        array_split(
+            &mut self.0,
+            pattern,
+            &string,
+            purgeempty.unwrap_or_default(),
+            |arr| arr.clear(),
+            |arr, index, value| {
+                if let Some(slot) = arr.get_mut(index) {
+                    *slot = value;
+                } else {
+                    for _ in 0..(index - arr.len()) {
+                        arr.push_back(tTJSVariant::new());
+                    }
+                    arr.push_back(value);
+                }
+            },
+            |arr, value| arr.push_back(value),
+        );
     }
 
     #[tjs(rename = "count")]
@@ -870,19 +1084,20 @@ fn save_struct_to(this: *mut iTJSDispatch2, name: &str, modestr: Option<String>)
 
 #[tjs2_function]
 #[tjs(return_this)]
-fn array_save_struct(
-    #[tjs(this)] this: *mut iTJSDispatch2,
-    name: String,
-    modestr: Option<String>,
-) {
+fn array_save_struct(#[tjs(this)] this: *mut iTJSDispatch2, name: String, modestr: Option<String>) {
     save_struct_to(this, &name, modestr);
 }
 
 #[unsafe(export_name = "V2Link")]
 unsafe extern "system-unwind" fn v2_link(exporter: *mut iTVPFunctionExporter) -> i32 {
     unsafe { TVPInitImportStub(exporter) };
+    unsafe {
+        ARRAY_CLASS = Some(tjs2_get_object!("Array"));
+        DICT_CLASS = Some(tjs2_get_object!("Dictionary"));
+    }
     let b_tree_map = BTreeMap::create_native_class().1;
     let vec_deque = VecDeque::create_native_class().1;
+    unsafe { VEC_DEQUE_CLASS = Some(tTJSVariant::from(vec_deque)) };
     let assign = create_array_assign();
     let save_struct = create_array_save_struct();
     register_var!(b_tree_map, vec_deque);
@@ -899,6 +1114,11 @@ unsafe extern "system-unwind" fn v2_unlink() -> i32 {
     }
     unregister_var!(b_tree_map, vec_deque);
     unregister_var_on!("Array", case = camel, assign, save_struct);
+    unsafe {
+        ARRAY_CLASS = None;
+        DICT_CLASS = None;
+        VEC_DEQUE_CLASS = None;
+    }
     unsafe { TVPUninitImportStub() };
     0
 }

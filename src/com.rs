@@ -76,7 +76,11 @@ impl Write for IStreamWrapper {
     }
 
     fn flush(&mut self) -> Result<()> {
-        unsafe { self.Commit(Com::STGC_DEFAULT) }.map_err(|e| Error::from_raw_os_error(e.code().0))
+        match unsafe { self.Commit(Com::STGC_DEFAULT) } {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == E_NOTIMPL => Ok(()),
+            Err(e) => Err(Error::from_raw_os_error(e.code().0)),
+        }
     }
 }
 

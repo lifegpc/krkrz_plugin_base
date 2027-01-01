@@ -479,11 +479,9 @@ fn array_split<C>(
     pattern: &mut tTJSVariant,
     string: &ttstr,
     purgeempty: bool,
-    mut clear: impl FnMut(&mut C),
     mut set_at: impl FnMut(&mut C, usize, tTJSVariant),
     mut push: impl FnMut(&mut C, tTJSVariant),
 ) {
-    clear(ctx);
     if pattern.is_object() {
         let obj = pattern.as_object_no_add_ref();
         if !obj.is_null() {
@@ -531,6 +529,216 @@ fn array_split<C>(
             (s_slice.len() - start) as std::ffi::c_int,
         ));
         push(ctx, tTJSVariant::from(&part));
+    }
+}
+
+fn array_sort(
+    items: &mut [tTJSVariant],
+    order: Option<&mut tTJSVariant>,
+    do_stable_sort: Option<bool>,
+) {
+    use std::cmp::Ordering;
+
+    let do_stable_sort = do_stable_sort.unwrap_or(false);
+    let mut sort_with = |cmp: &mut dyn FnMut(&tTJSVariant, &tTJSVariant) -> bool| {
+        let mut ord = |a: &tTJSVariant, b: &tTJSVariant| {
+            if cmp(a, b) {
+                Ordering::Less
+            } else if cmp(b, a) {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        };
+        if do_stable_sort {
+            items.sort_by(|a, b| ord(a, b));
+        } else {
+            items.sort_unstable_by(|a, b| ord(a, b));
+        }
+    };
+
+    enum SortMode {
+        NormalAsc,
+        NormalDesc,
+        NumericAsc,
+        NumericDesc,
+        StringAsc,
+        StringDesc,
+        Func,
+    }
+
+    let mode = match order.as_deref() {
+        Some(v) if !v.is_void() => {
+            if v.is_object() {
+                SortMode::Func
+            } else {
+                let s = ttstr::from(v);
+                let first = if s.length() > 0 {
+                    unsafe { *s.c_str() }
+                } else {
+                    0
+                };
+                match char::from_u32(first as u32) {
+                    Some('+') => SortMode::NormalAsc,
+                    Some('-') => SortMode::NormalDesc,
+                    Some('0') => SortMode::NumericAsc,
+                    Some('9') => SortMode::NumericDesc,
+                    Some('a') => SortMode::StringAsc,
+                    Some('z') => SortMode::StringDesc,
+                    _ => SortMode::NormalAsc,
+                }
+            }
+        }
+        _ => SortMode::NormalAsc,
+    };
+
+    match mode {
+        SortMode::NormalAsc => sort_with(&mut |a, b| (&a.less(b)).into()),
+        SortMode::NormalDesc => sort_with(&mut |a, b| (&a.greater(b)).into()),
+        SortMode::NumericAsc => sort_with(&mut |a, b| {
+            if a.is_string() && b.is_string() {
+                let mut l = a.clone();
+                let mut r = b.clone();
+                l.tonumber();
+                r.tonumber();
+                (&l.less(&r)).into()
+            } else {
+                (&a.less(b)).into()
+            }
+        }),
+        SortMode::NumericDesc => sort_with(&mut |a, b| {
+            if a.is_string() && b.is_string() {
+                let mut l = a.clone();
+                let mut r = b.clone();
+                l.tonumber();
+                r.tonumber();
+                (&l.greater(&r)).into()
+            } else {
+                (&a.greater(b)).into()
+            }
+        }),
+        SortMode::StringAsc => sort_with(&mut |a, b| {
+            if a.is_string() && b.is_string() {
+                (&a.less(b)).into()
+            } else {
+                ttstr::from(a) < ttstr::from(b)
+            }
+        }),
+        SortMode::StringDesc => sort_with(&mut |a, b| {
+            if a.is_string() && b.is_string() {
+                (&a.greater(b)).into()
+            } else {
+                ttstr::from(a) > ttstr::from(b)
+            }
+        }),
+        SortMode::Func => {
+            let clo_var = order.unwrap();
+            let mut clo = clo_var.as_object_closure2();
+            sort_with(&mut |a, b| {
+                let mut res = tTJSVariant::new();
+                let mut args = [a as *const _ as *mut _, b as *const _ as *mut _];
+                let hr = unsafe {
+                    clo.func_call(
+                        0,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        &mut res,
+                        2,
+                        args.as_mut_ptr(),
+                        ptr::null_mut(),
+                    )
+                };
+                if TJS_FAILED(hr) {
+                    throw_exception_message!("Failed to call sort comparator: {hr}");
+                }
+                (&res).into()
+            });
+        }
+    }
+}
+
+fn assign_array<C>(
+    ctx: &mut C,
+    target: &mut tTJSVariant,
+    mut push: impl FnMut(&mut C, tTJSVariant),
+) {
+    if !target.is_object() {
+        throw_exception_message("Target is not an object");
+    }
+    let mut clo = target.as_object_closure2();
+    let dsp = clo.select_object_no_add_ref();
+    if dsp.is_null() {
+        throw_null_access();
+    }
+
+    let is_array =
+        unsafe { (*dsp).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Array"), dsp) }
+            == TJS_S_TRUE;
+    if is_array {
+        let mut count = tTJSVariant::new();
+        let r = unsafe { (*dsp).prop_get(0, tjs_w!("count"), ptr::null_mut(), &mut count, dsp) };
+        if TJS_SUCCEEDED(r) {
+            let c = count.as_integer() as i32;
+            let mut item = tTJSVariant::new();
+            for i in 0..c {
+                let r = unsafe { (*dsp).prop_get_by_num(0, i, &mut item, dsp) };
+                if TJS_FAILED(r) {
+                    throw_exception_message!("Failed to get item {i}: {r}");
+                }
+                push(ctx, item.clone());
+            }
+            return;
+        }
+    }
+
+    struct EnumCallback {
+        on_push: *mut (dyn FnMut(tTJSVariant) + 'static),
+    }
+
+    impl TJSDispatch for EnumCallback {
+        fn func_call(
+            &mut self,
+            _flag: tjs_uint32,
+            _membername: *const tjs_char,
+            _hint: *mut tjs_uint32,
+            result: *mut tTJSVariant,
+            numparams: tjs_int,
+            param: *mut *mut tTJSVariant,
+            _objthis: *mut iTJSDispatch2,
+        ) -> tjs_error {
+            if numparams < 3 {
+                return TJS_E_BADPARAMCOUNT;
+            }
+            let flags = unsafe { (*(*param.add(1))).as_integer() } as u32;
+            if flags & (TJS_HIDDENMEMBER as u32) == 0 {
+                let key = tTJSVariant::from(unsafe { &*(*param) });
+                let val = tTJSVariant::from(unsafe { &*(*param.add(2)) });
+                unsafe {
+                    (*self.on_push)(key);
+                    (*self.on_push)(val);
+                }
+            }
+            if !result.is_null() {
+                unsafe { (*result).assign(1) };
+            }
+            TJS_S_OK
+        }
+    }
+
+    let mut on_push_closure = |v: tTJSVariant| push(ctx, v);
+    let on_push_ref: &mut dyn FnMut(tTJSVariant) = &mut on_push_closure;
+    let on_push_ptr: *mut (dyn FnMut(tTJSVariant) + 'static) =
+        unsafe { std::mem::transmute(on_push_ref as *mut dyn FnMut(tTJSVariant)) };
+    let cb = tTJSDispatch::new(EnumCallback {
+        on_push: on_push_ptr,
+    });
+    let cb_var = tTJSVariant::from(cb);
+    unsafe { (*cb).release() };
+    let cb = cb_var.as_object_no_add_ref();
+    let mut enum_closure = tTJSVariantClosure::new(cb, ptr::null_mut());
+    let hr = unsafe { (*dsp).enum_members(TJS_IGNOREPROP as u32, &mut enum_closure, dsp) };
+    if TJS_FAILED(hr) {
+        throw_exception_message!("Failed to enumerate members: {hr}");
     }
 }
 
@@ -628,12 +836,12 @@ impl VecDeque {
         _reserved: Option<&mut tTJSVariant>,
         purgeempty: Option<bool>,
     ) {
+        self.0.clear();
         array_split(
             &mut self.0,
             pattern,
             &string,
             purgeempty.unwrap_or_default(),
-            |arr| arr.clear(),
             |arr, index, value| {
                 if let Some(slot) = arr.get_mut(index) {
                     *slot = value;
@@ -646,6 +854,73 @@ impl VecDeque {
             },
             |arr, value| arr.push_back(value),
         );
+    }
+    #[tjs(rename = "split")]
+    fn split2(
+        pattern: &mut tTJSVariant,
+        string: ttstr,
+        _reserved: Option<&mut tTJSVariant>,
+        purgeempty: Option<bool>,
+    ) -> Self {
+        let mut t = Self::new();
+        array_split(
+            &mut t.0,
+            pattern,
+            &string,
+            purgeempty.unwrap_or_default(),
+            |arr, index, value| {
+                if let Some(slot) = arr.get_mut(index) {
+                    *slot = value;
+                } else {
+                    for _ in 0..(index - arr.len()) {
+                        arr.push_back(tTJSVariant::new());
+                    }
+                    arr.push_back(value);
+                }
+            },
+            |arr, value| arr.push_back(value),
+        );
+        t
+    }
+    fn join(
+        &self,
+        delimiter: ttstr,
+        _reserved: Option<&mut tTJSVariant>,
+        purgeempty: Option<bool>,
+    ) -> ttstr {
+        let purgeempty = purgeempty.unwrap_or_default();
+        let mut first = true;
+        let mut out = ttstr::new();
+        for i in self.0.iter() {
+            if purgeempty && i.is_void() {
+                continue;
+            }
+            if !first {
+                out += &delimiter;
+            } else {
+                first = false;
+            }
+            let s: ttstr = i.into();
+            out += &s;
+        }
+        out
+    }
+    fn sort(&mut self, order: Option<&mut tTJSVariant>, do_stable_sort: Option<bool>) {
+        array_sort(self.0.make_contiguous(), order, do_stable_sort)
+    }
+    fn reverse(&mut self) {
+        self.0.make_contiguous().reverse();
+    }
+    #[tjs(return_this)]
+    fn assign(&mut self, target: &mut tTJSVariant) {
+        self.0.clear();
+        assign_array(&mut self.0, target, |arr, v| arr.push_back(v));
+    }
+    #[tjs(rename = "assign")]
+    fn assign2(target: &mut tTJSVariant) -> Self {
+        let mut t = Self::new();
+        assign_array(&mut t.0, target, |arr, v| arr.push_back(v));
+        t
     }
 
     #[tjs(rename = "count")]

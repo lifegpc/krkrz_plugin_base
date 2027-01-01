@@ -888,22 +888,14 @@ unsafe extern "C-unwind" {
         lhs: *const tTJSVariant,
         rhs: *const tTJSVariant,
     );
-    fn tTJSVariant_equal(
-        out: *mut tTJSVariant,
-        lhs: *const tTJSVariant,
-        rhs: *const tTJSVariant,
-    );
+    fn tTJSVariant_equal(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
     fn tTJSVariant_not_equal(
         out: *mut tTJSVariant,
         lhs: *const tTJSVariant,
         rhs: *const tTJSVariant,
     );
     fn tTJSVariant_less(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
-    fn tTJSVariant_greater(
-        out: *mut tTJSVariant,
-        lhs: *const tTJSVariant,
-        rhs: *const tTJSVariant,
-    );
+    fn tTJSVariant_greater(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
     fn tTJSVariant_less_equal(
         out: *mut tTJSVariant,
         lhs: *const tTJSVariant,
@@ -918,21 +910,9 @@ unsafe extern "C-unwind" {
     fn tTJSVariant_idiv(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
     fn tTJSVariant_unary_plus(out: *mut tTJSVariant, val: *const tTJSVariant);
     fn tTJSVariant_bit_not(out: *mut tTJSVariant, val: *const tTJSVariant);
-    fn tTJSVariant_bitor(
-        out: *mut tTJSVariant,
-        lhs: *const tTJSVariant,
-        rhs: *const tTJSVariant,
-    );
-    fn tTJSVariant_bitxor(
-        out: *mut tTJSVariant,
-        lhs: *const tTJSVariant,
-        rhs: *const tTJSVariant,
-    );
-    fn tTJSVariant_bitand(
-        out: *mut tTJSVariant,
-        lhs: *const tTJSVariant,
-        rhs: *const tTJSVariant,
-    );
+    fn tTJSVariant_bitor(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_bitxor(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
+    fn tTJSVariant_bitand(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
     fn tTJSVariant_shr(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
     fn tTJSVariant_shl(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
     fn tTJSVariant_rem(out: *mut tTJSVariant, lhs: *const tTJSVariant, rhs: *const tTJSVariant);
@@ -3164,6 +3144,12 @@ impl Assign<&tTJSString> for tTJSVariant {
         };
         let re = ptr(self, rhs as *const _);
         unsafe { &mut *re }
+    }
+}
+
+impl Assign<ttstr> for tTJSVariant {
+    fn assign(&mut self, rhs: ttstr) -> &mut Self {
+        self.assign(&rhs)
     }
 }
 

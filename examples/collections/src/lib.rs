@@ -999,10 +999,18 @@ impl TJSDispatch for WeakWrapper {
         result: *mut tTJSVariant,
         numparams: tjs_int,
         param: *mut *mut tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
         unsafe {
-            (*self.target).func_call(flag, membername, hint, result, numparams, param, objthis)
+            (*self.target).func_call(
+                flag,
+                membername,
+                hint,
+                result,
+                numparams,
+                param,
+                self.target,
+            )
         }
     }
     fn func_call_by_num(
@@ -1012,9 +1020,9 @@ impl TJSDispatch for WeakWrapper {
         result: *mut tTJSVariant,
         numparams: tjs_int,
         param: *mut *mut tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).func_call_by_num(flag, num, result, numparams, param, objthis) }
+        unsafe { (*self.target).func_call_by_num(flag, num, result, numparams, param, self.target) }
     }
     fn prop_get(
         &mut self,
@@ -1022,18 +1030,18 @@ impl TJSDispatch for WeakWrapper {
         membername: *const tjs_char,
         hint: *mut tjs_uint32,
         result: *mut tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).prop_get(flag, membername, hint, result, objthis) }
+        unsafe { (*self.target).prop_get(flag, membername, hint, result, self.target) }
     }
     fn prop_get_by_num(
         &mut self,
         flag: tjs_uint32,
         num: tjs_int,
         result: *mut tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).prop_get_by_num(flag, num, result, objthis) }
+        unsafe { (*self.target).prop_get_by_num(flag, num, result, self.target) }
     }
     fn prop_set(
         &mut self,
@@ -1041,103 +1049,103 @@ impl TJSDispatch for WeakWrapper {
         membername: *const tjs_char,
         hint: *mut tjs_uint32,
         param: *const tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).prop_set(flag, membername, hint, param, objthis) }
+        unsafe { (*self.target).prop_set(flag, membername, hint, param, self.target) }
     }
     fn prop_set_by_num(
         &mut self,
         flag: tjs_uint32,
         num: tjs_int,
         param: *const tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).prop_set_by_num(flag, num, param, objthis) }
+        unsafe { (*self.target).prop_set_by_num(flag, num, param, self.target) }
     }
     fn get_count(
         &mut self,
         result: *mut tjs_int,
         membername: *const tjs_char,
         hint: *mut tjs_uint32,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).get_count(result, membername, hint, objthis) }
+        unsafe { (*self.target).get_count(result, membername, hint, self.target) }
     }
     fn get_count_by_num(
         &mut self,
         result: *mut tjs_int,
         num: tjs_int,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).get_count_by_num(result, num, objthis) }
+        unsafe { (*self.target).get_count_by_num(result, num, self.target) }
     }
     fn prop_set_by_vs(
         &mut self,
         flag: tjs_uint32,
         membername: *mut tTJSVariantString,
         param: *const tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).prop_set_by_vs(flag, membername, param, objthis) }
+        unsafe { (*self.target).prop_set_by_vs(flag, membername, param, self.target) }
     }
     fn enum_members(
         &mut self,
         flag: tjs_uint32,
         callback: *mut tTJSVariantClosure,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).enum_members(flag, callback, objthis) }
+        unsafe { (*self.target).enum_members(flag, callback, self.target) }
     }
     fn delete_member(
         &mut self,
         flag: tjs_uint32,
         membername: *const tjs_char,
         hint: *mut tjs_uint32,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).delete_member(flag, membername, hint, objthis) }
+        unsafe { (*self.target).delete_member(flag, membername, hint, self.target) }
     }
     fn delete_member_by_num(
         &mut self,
         flag: tjs_uint32,
         num: tjs_int,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).delete_member_by_num(flag, num, objthis) }
+        unsafe { (*self.target).delete_member_by_num(flag, num, self.target) }
     }
     fn invalidate(
         &mut self,
         flag: tjs_uint32,
         membername: *const tjs_char,
         hint: *mut tjs_uint32,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).invalidate(flag, membername, hint, objthis) }
+        unsafe { (*self.target).invalidate(flag, membername, hint, self.target) }
     }
     fn invalidate_by_num(
         &mut self,
         flag: tjs_uint32,
         num: tjs_int,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).invalidate_by_num(flag, num, objthis) }
+        unsafe { (*self.target).invalidate_by_num(flag, num, self.target) }
     }
     fn is_valid(
         &mut self,
         flag: tjs_uint32,
         membername: *const tjs_char,
         hint: *mut tjs_uint32,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).is_valid(flag, membername, hint, objthis) }
+        unsafe { (*self.target).is_valid(flag, membername, hint, self.target) }
     }
     fn is_valid_by_num(
         &mut self,
         flag: tjs_uint32,
         num: tjs_int,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).is_valid_by_num(flag, num, objthis) }
+        unsafe { (*self.target).is_valid_by_num(flag, num, self.target) }
     }
     fn create_new(
         &mut self,
@@ -1147,10 +1155,18 @@ impl TJSDispatch for WeakWrapper {
         result: *mut *mut iTJSDispatch2,
         numparams: tjs_int,
         param: *mut *mut tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
         unsafe {
-            (*self.target).create_new(flag, membername, hint, result, numparams, param, objthis)
+            (*self.target).create_new(
+                flag,
+                membername,
+                hint,
+                result,
+                numparams,
+                param,
+                self.target,
+            )
         }
     }
     fn create_new_by_num(
@@ -1160,9 +1176,11 @@ impl TJSDispatch for WeakWrapper {
         result: *mut *mut iTJSDispatch2,
         numparams: tjs_int,
         param: *mut *mut tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).create_new_by_num(flag, num, result, numparams, param, objthis) }
+        unsafe {
+            (*self.target).create_new_by_num(flag, num, result, numparams, param, self.target)
+        }
     }
     fn is_instance_of(
         &mut self,
@@ -1170,18 +1188,18 @@ impl TJSDispatch for WeakWrapper {
         membername: *const tjs_char,
         hint: *mut tjs_uint32,
         classname: *const tjs_char,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).is_instance_of(flag, membername, hint, classname, objthis) }
+        unsafe { (*self.target).is_instance_of(flag, membername, hint, classname, self.target) }
     }
     fn is_instance_of_by_num(
         &mut self,
         flag: tjs_uint32,
         num: tjs_int,
         classname: *const tjs_char,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).is_instance_of_by_num(flag, num, classname, objthis) }
+        unsafe { (*self.target).is_instance_of_by_num(flag, num, classname, self.target) }
     }
     fn operation(
         &mut self,
@@ -1190,9 +1208,9 @@ impl TJSDispatch for WeakWrapper {
         hint: *mut tjs_uint32,
         result: *mut tTJSVariant,
         param: *const tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).operation(flag, membername, hint, result, param, objthis) }
+        unsafe { (*self.target).operation(flag, membername, hint, result, param, self.target) }
     }
     fn operation_by_num(
         &mut self,
@@ -1200,9 +1218,9 @@ impl TJSDispatch for WeakWrapper {
         num: tjs_int,
         result: *mut tTJSVariant,
         param: *const tTJSVariant,
-        objthis: *mut iTJSDispatch2,
+        _objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
-        unsafe { (*self.target).operation_by_num(flag, num, result, param, objthis) }
+        unsafe { (*self.target).operation_by_num(flag, num, result, param, self.target) }
     }
     fn native_instance_support(
         &mut self,

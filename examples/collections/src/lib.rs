@@ -986,6 +986,242 @@ fn check_object_closure_remove(owner: *mut iTJSDispatch2, val: &tTJSVariant) {
     }
 }
 
+struct WeakWrapper {
+    target: *mut iTJSDispatch2,
+}
+
+impl TJSDispatch for WeakWrapper {
+    fn func_call(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        numparams: tjs_int,
+        param: *mut *mut tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe {
+            (*self.target).func_call(flag, membername, hint, result, numparams, param, objthis)
+        }
+    }
+    fn func_call_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        result: *mut tTJSVariant,
+        numparams: tjs_int,
+        param: *mut *mut tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).func_call_by_num(flag, num, result, numparams, param, objthis) }
+    }
+    fn prop_get(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).prop_get(flag, membername, hint, result, objthis) }
+    }
+    fn prop_get_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        result: *mut tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).prop_get_by_num(flag, num, result, objthis) }
+    }
+    fn prop_set(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        param: *const tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).prop_set(flag, membername, hint, param, objthis) }
+    }
+    fn prop_set_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        param: *const tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).prop_set_by_num(flag, num, param, objthis) }
+    }
+    fn get_count(
+        &mut self,
+        result: *mut tjs_int,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).get_count(result, membername, hint, objthis) }
+    }
+    fn get_count_by_num(
+        &mut self,
+        result: *mut tjs_int,
+        num: tjs_int,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).get_count_by_num(result, num, objthis) }
+    }
+    fn prop_set_by_vs(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *mut tTJSVariantString,
+        param: *const tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).prop_set_by_vs(flag, membername, param, objthis) }
+    }
+    fn enum_members(
+        &mut self,
+        flag: tjs_uint32,
+        callback: *mut tTJSVariantClosure,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).enum_members(flag, callback, objthis) }
+    }
+    fn delete_member(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).delete_member(flag, membername, hint, objthis) }
+    }
+    fn delete_member_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).delete_member_by_num(flag, num, objthis) }
+    }
+    fn invalidate(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).invalidate(flag, membername, hint, objthis) }
+    }
+    fn invalidate_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).invalidate_by_num(flag, num, objthis) }
+    }
+    fn is_valid(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).is_valid(flag, membername, hint, objthis) }
+    }
+    fn is_valid_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).is_valid_by_num(flag, num, objthis) }
+    }
+    fn create_new(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        result: *mut *mut iTJSDispatch2,
+        numparams: tjs_int,
+        param: *mut *mut tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe {
+            (*self.target).create_new(flag, membername, hint, result, numparams, param, objthis)
+        }
+    }
+    fn create_new_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        result: *mut *mut iTJSDispatch2,
+        numparams: tjs_int,
+        param: *mut *mut tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).create_new_by_num(flag, num, result, numparams, param, objthis) }
+    }
+    fn is_instance_of(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        classname: *const tjs_char,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).is_instance_of(flag, membername, hint, classname, objthis) }
+    }
+    fn is_instance_of_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        classname: *const tjs_char,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).is_instance_of_by_num(flag, num, classname, objthis) }
+    }
+    fn operation(
+        &mut self,
+        flag: tjs_uint32,
+        membername: *const tjs_char,
+        hint: *mut tjs_uint32,
+        result: *mut tTJSVariant,
+        param: *const tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).operation(flag, membername, hint, result, param, objthis) }
+    }
+    fn operation_by_num(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_int,
+        result: *mut tTJSVariant,
+        param: *const tTJSVariant,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        unsafe { (*self.target).operation_by_num(flag, num, result, param, objthis) }
+    }
+    fn native_instance_support(
+        &mut self,
+        flag: tjs_uint32,
+        classid: tjs_int32,
+        pointer: *mut *mut iTJSNativeInstance,
+    ) -> tjs_error {
+        unsafe { (*self.target).native_instance_support(flag, classid, pointer) }
+    }
+    fn class_instance_info(
+        &mut self,
+        flag: tjs_uint32,
+        num: tjs_uint,
+        value: *mut tTJSVariant,
+    ) -> tjs_error {
+        unsafe { (*self.target).class_instance_info(flag, num, value) }
+    }
+}
+
 struct VecDeque(std::collections::VecDeque<tTJSVariant>, *mut iTJSDispatch2);
 
 #[Tjs2Class]
@@ -1608,6 +1844,16 @@ impl VecDeque {
             }
         }
         TJS_E_FAIL
+    }
+
+    fn weak(&self, #[tjs(this)] this: *mut iTJSDispatch2) -> tTJSVariant {
+        if this.is_null() {
+            return tTJSVariant::new();
+        }
+        let w = tTJSDispatch::new(WeakWrapper { target: this });
+        let var = tTJSVariant::from(w);
+        unsafe { (*w).release() };
+        var
     }
 
     #[tjs(class_dispatch = "is_instance_of")]

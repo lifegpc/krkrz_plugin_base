@@ -1,3 +1,45 @@
+## Circular References
+
+TJS2 uses reference counting without a cycle-collecting garbage collector.
+
+### Direct Self-References (`VecDeque`)
+
+`VecDeque` automatically compensates direct self-references when elements are added, overwritten, removed, or cleared by checking both `closure.Object` and `closure.ObjThis` against the owning instance:
+
+- `a[0] = a;` (`Object == a`)
+- `a[1] = function() {} incontextof a;` (`ObjThis == a`)
+
+On destruction (`delete a;`), `Drop` balances and clears these references safely without re-entering destruction.
+
+> Note: Upstream `krkrz`'s built-in `Array` only checks `ObjThis`, so `arr[0] = arr;` still leaks on stock `Array`.
+
+### Indirect Cycles (`a <-> b`)
+
+Direct self-reference compensation cannot detect multi-object reference cycles:
+
+```tjs
+var a = new VecDeque();
+var b = new VecDeque();
+a[0] = b;
+b[0] = a; // indirect cycle: neither a nor b will be freed when deleted
+```
+
+To break or avoid indirect cycles:
+
+1. Call `clear()` explicitly before deleting (e.g., `a.clear();` or `b.clear();`).
+2. Use `weak()` to obtain a non-owning forwarding wrapper that does not call `AddRef` / `Release` on the target object:
+
+```tjs
+var a = new VecDeque();
+var b = new VecDeque();
+a[0] = b;
+b[0] = a.weak(); // does not keep `a` alive
+delete a;
+delete b;
+```
+
+> **Safety Warning**: `weak()` stores a raw pointer to the target without tracking liveness. Ensure the target object remains alive while the wrapper is used; accessing a dangling weak wrapper is undefined behavior and will likely crash.
+
 ## Benchmarks
 ### VecDeque vs Array
 Tested with x86 msvc (Rust version: `1.98.0 (88d9e12ae 2026-08-18)`)

@@ -12,7 +12,7 @@ static mut ARRAY_CLASS: Option<tTJSVariant> = None;
 static mut DICT_CLASS: Option<tTJSVariant> = None;
 static mut VEC_DEQUE_CLASS: Option<tTJSVariant> = None;
 generate_origin_static_block!(b_tree_map, vec_deque);
-generate_origin_static_block_on!("Array", assign, save_struct);
+generate_origin_static_block_on!("Array", assign, save_struct, assign_struct);
 
 struct Ranges<T: FromStr = String>(Bound<T>, Bound<T>);
 
@@ -742,16 +742,303 @@ fn assign_array<C>(
     }
 }
 
-struct VecDeque(std::collections::VecDeque<tTJSVariant>);
+fn arr_assign_struct(
+    target: &mut tTJSVariant,
+    dict_class: &mut tTJSVariant,
+    array_class: &mut tTJSVariant,
+    mut on_push: impl FnMut(tTJSVariant),
+) {
+    struct StackGuard(*mut Vec<*mut iTJSDispatch2>);
+    impl Drop for StackGuard {
+        fn drop(&mut self) {
+            unsafe { (*self.0).pop() };
+        }
+    }
+
+    fn create_instance(class_var: &mut tTJSVariant, label: &str) -> tTJSVariant {
+        if !class_var.is_object() {
+            throw_exception_message!("{label} class is not an object");
+        }
+        let cls = class_var.as_object_no_add_ref();
+        if cls.is_null() {
+            throw_exception_message!("{label} class object is null");
+        }
+        let mut instance: *mut iTJSDispatch2 = ptr::null_mut();
+        let hr = unsafe {
+            (*cls).create_new(
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut instance,
+                0,
+                ptr::null_mut(),
+                cls,
+            )
+        };
+        if TJS_FAILED(hr) || instance.is_null() {
+            throw_exception_message!("Failed to create {label} instance: {hr}");
+        }
+        let var = tTJSVariant::from(instance);
+        unsafe { (*instance).release() };
+        var
+    }
+
+    fn clone_array_elements(
+        src: *mut iTJSDispatch2,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+        dict_class: &mut tTJSVariant,
+        array_class: &mut tTJSVariant,
+        on_item: &mut dyn FnMut(usize, tTJSVariant),
+    ) {
+        let mut count = tTJSVariant::new();
+        let r = unsafe { (*src).prop_get(0, tjs_w!("count"), ptr::null_mut(), &mut count, src) };
+        if TJS_FAILED(r) {
+            throw_exception_message!("Failed to get array count: {r}");
+        }
+        let c = count.as_integer();
+        if c < 0 {
+            throw_exception_message!("Array count is negative");
+        }
+        stack.push(src);
+        let _guard = StackGuard(stack);
+        let mut item = tTJSVariant::new();
+        for i in 0..c as usize {
+            let r = unsafe { (*src).prop_get_by_num(0, i as tjs_int, &mut item, src) };
+            if TJS_FAILED(r) {
+                throw_exception_message!("Failed to get item {i}: {r}");
+            }
+            let cloned = clone_value(&item, unsafe { &mut *_guard.0 }, dict_class, array_class);
+            on_item(i, cloned);
+        }
+    }
+
+    fn clone_dict_members(
+        src: *mut iTJSDispatch2,
+        dst: *mut iTJSDispatch2,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+        dict_class: &mut tTJSVariant,
+        array_class: &mut tTJSVariant,
+    ) {
+        struct EnumStructCallback {
+            dst: *mut iTJSDispatch2,
+            stack: *mut Vec<*mut iTJSDispatch2>,
+            dict_class: *mut tTJSVariant,
+            array_class: *mut tTJSVariant,
+        }
+
+        impl TJSDispatch for EnumStructCallback {
+            fn func_call(
+                &mut self,
+                _flag: tjs_uint32,
+                _membername: *const tjs_char,
+                _hint: *mut tjs_uint32,
+                result: *mut tTJSVariant,
+                numparams: tjs_int,
+                param: *mut *mut tTJSVariant,
+                _objthis: *mut iTJSDispatch2,
+            ) -> tjs_error {
+                if numparams < 3 {
+                    return TJS_E_BADPARAMCOUNT;
+                }
+                let flags = unsafe { (*(*param.add(1))).as_integer() } as u32;
+                if flags & (TJS_HIDDENMEMBER as u32) == 0 {
+                    let key = ttstr::from(unsafe { &*(*param) });
+                    let val = unsafe { &*(*param.add(2)) };
+                    let cloned = clone_value(
+                        val,
+                        unsafe { &mut *self.stack },
+                        unsafe { &mut *self.dict_class },
+                        unsafe { &mut *self.array_class },
+                    );
+                    let hr = unsafe {
+                        (*self.dst).prop_set(
+                            TJS_MEMBERENSURE as u32,
+                            key.c_str(),
+                            ptr::null_mut(),
+                            &cloned,
+                            self.dst,
+                        )
+                    };
+                    if TJS_FAILED(hr) {
+                        return hr;
+                    }
+                }
+                if !result.is_null() {
+                    unsafe { (*result).assign(1) };
+                }
+                TJS_S_OK
+            }
+        }
+
+        stack.push(src);
+        let _guard = StackGuard(stack);
+        let cb = tTJSDispatch::new(EnumStructCallback {
+            dst,
+            stack: _guard.0,
+            dict_class,
+            array_class,
+        });
+        let cb_var = tTJSVariant::from(cb);
+        unsafe { (*cb).release() };
+        let cb = cb_var.as_object_no_add_ref();
+        let mut enum_closure = tTJSVariantClosure::new(cb, ptr::null_mut());
+        let hr = unsafe { (*src).enum_members(TJS_IGNOREPROP as u32, &mut enum_closure, src) };
+        if TJS_FAILED(hr) {
+            throw_exception_message!("Failed to enumerate dictionary members: {hr}");
+        }
+    }
+
+    fn clone_value(
+        value: &tTJSVariant,
+        stack: &mut Vec<*mut iTJSDispatch2>,
+        dict_class: &mut tTJSVariant,
+        array_class: &mut tTJSVariant,
+    ) -> tTJSVariant {
+        if !value.is_object() {
+            return value.clone();
+        }
+        let dsp = value.as_object_no_add_ref();
+        if dsp.is_null() {
+            return value.clone();
+        }
+        let is_dict = unsafe {
+            (*dsp).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Dictionary"), dsp)
+        } == TJS_S_TRUE;
+        if is_dict {
+            if stack.contains(&dsp) {
+                return tTJSVariant::from(ptr::null_mut() as *mut iTJSDispatch2);
+            }
+            let new_dict_var = create_instance(dict_class, "dict");
+            let new_dict = new_dict_var.as_object_no_add_ref();
+            clone_dict_members(dsp, new_dict, stack, dict_class, array_class);
+            return new_dict_var;
+        }
+        let is_array = unsafe {
+            (*dsp).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Array"), dsp)
+        } == TJS_S_TRUE;
+        if is_array {
+            if stack.contains(&dsp) {
+                return tTJSVariant::from(ptr::null_mut() as *mut iTJSDispatch2);
+            }
+            let new_arr_var = create_instance(array_class, "array");
+            let new_arr = new_arr_var.as_object_no_add_ref();
+            clone_array_elements(dsp, stack, dict_class, array_class, &mut |idx, item| {
+                let hr = unsafe {
+                    (*new_arr).prop_set_by_num(
+                        TJS_MEMBERENSURE as u32,
+                        idx as tjs_int,
+                        &item,
+                        new_arr,
+                    )
+                };
+                if TJS_FAILED(hr) {
+                    throw_exception_message!("Failed to set array element {idx}: {hr}");
+                }
+            });
+            return new_arr_var;
+        }
+        value.clone()
+    }
+
+    if !target.is_object() {
+        throw_exception_message("Specify Dictionary or Array");
+    }
+    let mut clo = target.as_object_closure2();
+    let dsp = clo.select_object_no_add_ref();
+    if dsp.is_null() {
+        throw_null_access();
+    }
+    let is_array = unsafe {
+        (*dsp).is_instance_of(0, ptr::null(), ptr::null_mut(), tjs_w!("Array"), dsp)
+    } == TJS_S_TRUE;
+    if !is_array {
+        throw_exception_message("target must be Array like.");
+    }
+    let mut stack = Vec::new();
+    clone_array_elements(dsp, &mut stack, dict_class, array_class, &mut |_, item| {
+        on_push(item);
+    });
+}
+
+#[inline]
+fn check_object_closure_add(owner: *mut iTJSDispatch2, val: &tTJSVariant) {
+    if !owner.is_null() && val.is_object() {
+        let clo = val.as_object_closure_no_add_ref();
+        if clo.Object == owner {
+            unsafe { (*owner).release() };
+        }
+        if clo.ObjThis == owner {
+            unsafe { (*owner).release() };
+        }
+    }
+}
+
+#[inline]
+fn check_object_closure_remove(owner: *mut iTJSDispatch2, val: &tTJSVariant) {
+    if !owner.is_null() && val.is_object() {
+        let clo = val.as_object_closure_no_add_ref();
+        if clo.Object == owner {
+            unsafe { (*owner).add_ref() };
+        }
+        if clo.ObjThis == owner {
+            unsafe { (*owner).add_ref() };
+        }
+    }
+}
+
+struct VecDeque(std::collections::VecDeque<tTJSVariant>, *mut iTJSDispatch2);
 
 #[Tjs2Class]
 #[tjs(dispatch)]
 impl VecDeque {
     // Keep same interface as Array
+    #[tjs(skip)]
+    fn record_owner(&mut self, owner: *mut iTJSDispatch2) {
+        if self.1.is_null() && !owner.is_null() {
+            self.1 = owner;
+        }
+    }
+
+    #[tjs(skip)]
+    fn clear_with_owner(&mut self, owner: *mut iTJSDispatch2) {
+        let owner = if !owner.is_null() { owner } else { self.1 };
+        if !owner.is_null() {
+            for v in self.0.iter() {
+                check_object_closure_remove(owner, v);
+            }
+        }
+        self.0.clear();
+    }
+
+    #[tjs(skip)]
+    fn set_slot(&mut self, owner: *mut iTJSDispatch2, index: usize, param: *const tTJSVariant) {
+        self.record_owner(owner);
+        if let Some(slot) = self.0.get_mut(index) {
+            check_object_closure_remove(owner, slot);
+            if param.is_null() {
+                slot.assign(());
+            } else {
+                slot.assign(unsafe { &*param });
+            }
+            check_object_closure_add(owner, slot);
+        } else {
+            for _ in 0..(index - self.0.len()) {
+                self.0.push_back(tTJSVariant::new());
+            }
+            let p = if param.is_null() {
+                tTJSVariant::new()
+            } else {
+                tTJSVariant::from(unsafe { &*param })
+            };
+            check_object_closure_add(owner, &p);
+            self.0.push_back(p);
+        }
+    }
+
     #[tjs(return_this)]
-    fn load(&mut self, name: String, modestr: Option<String>) {
+    fn load(&mut self, #[tjs(this)] this: *mut iTJSDispatch2, name: String, modestr: Option<String>) {
         let modestr = modestr.unwrap_or_default();
-        self.clear();
+        self.clear_with_owner(this);
         array_files::load(
             &name,
             &modestr,
@@ -807,11 +1094,12 @@ impl VecDeque {
     #[inline(always)]
     fn load_struct2(
         &mut self,
+        #[tjs(this)] this: *mut iTJSDispatch2,
         name: String,
         mode: Option<String>,
         dict_obj: Option<&mut tTJSVariant>,
     ) -> struct_files::Result<tTJSVariant> {
-        self.0.clear();
+        self.clear_with_owner(this);
         Self::load_struct(name, mode, dict_obj)
     }
     #[tjs(return_this)]
@@ -831,12 +1119,13 @@ impl VecDeque {
     #[tjs(return_this)]
     fn split(
         &mut self,
+        #[tjs(this)] this: *mut iTJSDispatch2,
         pattern: &mut tTJSVariant,
         string: ttstr,
         _reserved: Option<&mut tTJSVariant>,
         purgeempty: Option<bool>,
     ) {
-        self.0.clear();
+        self.clear_with_owner(this);
         array_split(
             &mut self.0,
             pattern,
@@ -912,15 +1201,83 @@ impl VecDeque {
         self.0.make_contiguous().reverse();
     }
     #[tjs(return_this)]
-    fn assign(&mut self, target: &mut tTJSVariant) {
-        self.0.clear();
-        assign_array(&mut self.0, target, |arr, v| arr.push_back(v));
+    fn assign(&mut self, #[tjs(this)] this: *mut iTJSDispatch2, target: &mut tTJSVariant) {
+        self.record_owner(this);
+        self.clear_with_owner(this);
+        assign_array(&mut self.0, target, |arr, v| {
+            check_object_closure_add(this, &v);
+            arr.push_back(v);
+        });
     }
     #[tjs(rename = "assign")]
     fn assign2(target: &mut tTJSVariant) -> Self {
         let mut t = Self::new();
         assign_array(&mut t.0, target, |arr, v| arr.push_back(v));
         t
+    }
+    #[tjs(case = camel)]
+    fn assign_struct(
+        &mut self,
+        #[tjs(this)] this: *mut iTJSDispatch2,
+        target: &mut tTJSVariant,
+        dict_obj: Option<&mut tTJSVariant>,
+    ) {
+        self.record_owner(this);
+        self.clear_with_owner(this);
+        let mut array_cls = unsafe {
+            (*ptr::addr_of!(VEC_DEQUE_CLASS))
+                .as_ref()
+                .expect("VecDeque class is not initialized")
+                .clone()
+        };
+        match dict_obj {
+            Some(obj) if obj.is_object() => {
+                arr_assign_struct(target, obj, &mut array_cls, |v| {
+                    check_object_closure_add(this, &v);
+                    self.0.push_back(v);
+                });
+            }
+            _ => {
+                let mut dict_cls = unsafe {
+                    (*ptr::addr_of!(DICT_CLASS))
+                        .as_ref()
+                        .expect("Dictionary class is not initialized")
+                        .clone()
+                };
+                arr_assign_struct(target, &mut dict_cls, &mut array_cls, |v| {
+                    check_object_closure_add(this, &v);
+                    self.0.push_back(v);
+                });
+            }
+        }
+    }
+    #[tjs(rename = "assignStruct")]
+    fn assign_struct2(target: &mut tTJSVariant, dict_obj: Option<&mut tTJSVariant>) -> Self {
+        let mut t = Self::new();
+        let mut array_cls = unsafe {
+            (*ptr::addr_of!(VEC_DEQUE_CLASS))
+                .as_ref()
+                .expect("VecDeque class is not initialized")
+                .clone()
+        };
+        match dict_obj {
+            Some(obj) if obj.is_object() => {
+                arr_assign_struct(target, obj, &mut array_cls, |v| t.0.push_back(v));
+            }
+            _ => {
+                let mut dict_cls = unsafe {
+                    (*ptr::addr_of!(DICT_CLASS))
+                        .as_ref()
+                        .expect("Dictionary class is not initialized")
+                        .clone()
+                };
+                arr_assign_struct(target, &mut dict_cls, &mut array_cls, |v| t.0.push_back(v));
+            }
+        }
+        t
+    }
+    fn clear(&mut self, #[tjs(this)] this: *mut iTJSDispatch2) {
+        self.clear_with_owner(this);
     }
 
     #[tjs(rename = "count")]
@@ -934,41 +1291,52 @@ impl VecDeque {
     }
 
     fn new() -> Self {
-        Self(Default::default())
+        Self(Default::default(), ptr::null_mut())
     }
 
     fn with_capacity(capacity: u128) -> Self {
-        Self(std::collections::VecDeque::with_capacity(capacity as usize))
+        Self(
+            std::collections::VecDeque::with_capacity(capacity as usize),
+            ptr::null_mut(),
+        )
     }
 
-    fn append(&mut self, another: &mut tTJSVariant) {
+    fn append(&mut self, #[tjs(this)] this: *mut iTJSDispatch2, another: &mut tTJSVariant) {
         if !Self::is_instance_of2(another) {
             throw_exception_message("another is not VecDeque.");
         }
-        self.0.append(&mut Self::get_ref2(another).0)
+        self.record_owner(this);
+        let another_obj = another.as_object_no_add_ref();
+        let mut other = Self::get_ref2(another);
+        while let Some(v) = other.0.pop_front() {
+            check_object_closure_remove(another_obj, &v);
+            check_object_closure_add(this, &v);
+            self.0.push_back(v);
+        }
     }
 
     fn get_back(&self) -> Option<&tTJSVariant> {
         self.0.back()
     }
 
-    fn set_back(&mut self, v: &mut tTJSVariant) {
+    fn set_back(&mut self, #[tjs(this)] this: *mut iTJSDispatch2, v: &mut tTJSVariant) {
+        self.record_owner(this);
         match self.0.back_mut() {
             Some(a) => {
+                check_object_closure_remove(this, a);
                 a.assign(&*v);
+                check_object_closure_add(this, a);
             }
             None => {
-                self.0.push_back(v.clone());
+                let val = v.clone();
+                check_object_closure_add(this, &val);
+                self.0.push_back(val);
             }
         }
     }
 
     fn capacity(&self) -> u128 {
         self.0.capacity() as u128
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
     }
 
     fn contains(&self, value: &mut tTJSVariant) -> bool {
@@ -987,13 +1355,18 @@ impl VecDeque {
         self.0.front()
     }
 
-    fn set_front(&mut self, v: &mut tTJSVariant) {
+    fn set_front(&mut self, #[tjs(this)] this: *mut iTJSDispatch2, v: &mut tTJSVariant) {
+        self.record_owner(this);
         match self.0.front_mut() {
             Some(a) => {
+                check_object_closure_remove(this, a);
                 a.assign(&*v);
+                check_object_closure_add(this, a);
             }
             None => {
-                self.0.push_front(v.clone());
+                let val = v.clone();
+                check_object_closure_add(this, &val);
+                self.0.push_front(val);
             }
         }
     }
@@ -1006,32 +1379,42 @@ impl VecDeque {
         self.0.len() as u128
     }
 
-    fn pop_back(&mut self) -> tTJSVariant {
-        self.0.pop_back().unwrap_or_default()
-    }
-
-    fn pop_front(&mut self) -> tTJSVariant {
-        self.0.pop_front().unwrap_or_default()
-    }
-
-    fn push_back(&mut self, value: &mut tTJSVariant) {
-        self.0.push_back(value.clone());
-    }
-
-    fn push_front(&mut self, value: &mut tTJSVariant) {
-        self.0.push_front(value.clone());
-    }
-
-    fn set(&mut self, index: u128, value: &mut tTJSVariant) {
-        let index = index as usize;
-        if let Some(i) = self.0.get_mut(index) {
-            i.assign(&(*value));
-        } else {
-            for _ in 0..(index - self.0.len()) {
-                self.0.push_back(tTJSVariant::new());
+    fn pop_back(&mut self, #[tjs(this)] this: *mut iTJSDispatch2) -> tTJSVariant {
+        match self.0.pop_back() {
+            Some(v) => {
+                check_object_closure_remove(this, &v);
+                v
             }
-            self.0.push_back(value.clone());
+            None => tTJSVariant::new(),
         }
+    }
+
+    fn pop_front(&mut self, #[tjs(this)] this: *mut iTJSDispatch2) -> tTJSVariant {
+        match self.0.pop_front() {
+            Some(v) => {
+                check_object_closure_remove(this, &v);
+                v
+            }
+            None => tTJSVariant::new(),
+        }
+    }
+
+    fn push_back(&mut self, #[tjs(this)] this: *mut iTJSDispatch2, value: &mut tTJSVariant) {
+        self.record_owner(this);
+        let val = value.clone();
+        check_object_closure_add(this, &val);
+        self.0.push_back(val);
+    }
+
+    fn push_front(&mut self, #[tjs(this)] this: *mut iTJSDispatch2, value: &mut tTJSVariant) {
+        self.record_owner(this);
+        let val = value.clone();
+        check_object_closure_add(this, &val);
+        self.0.push_front(val);
+    }
+
+    fn set(&mut self, #[tjs(this)] this: *mut iTJSDispatch2, index: u128, value: &mut tTJSVariant) {
+        self.set_slot(this, index as usize, value);
     }
 
     fn to_array(&self) -> tTJSVariant {
@@ -1120,7 +1503,7 @@ impl VecDeque {
         membername: *const tjs_char,
         _hint: *mut tjs_uint32,
         param: *const tTJSVariant,
-        _objthis: *mut iTJSDispatch2,
+        objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
         if membername.is_null() {
             return TJS_E_NOTIMPL;
@@ -1132,23 +1515,7 @@ impl VecDeque {
                 return TJS_E_MEMBERNOTFOUND;
             }
         };
-        if let Some(i) = self.0.get_mut(index) {
-            if param.is_null() {
-                i.assign(());
-            } else {
-                i.assign(unsafe { &*param });
-            }
-        } else {
-            for _ in 0..(index - self.0.len()) {
-                self.0.push_back(tTJSVariant::new());
-            }
-            let p = if param.is_null() {
-                tTJSVariant::new()
-            } else {
-                tTJSVariant::from(unsafe { &*param })
-            };
-            self.0.push_back(p);
-        }
+        self.set_slot(objthis, index, param);
         TJS_S_OK
     }
     #[tjs(object_dispatch)]
@@ -1157,7 +1524,7 @@ impl VecDeque {
         _flag: tjs_uint32,
         num: tjs_int,
         param: *const tTJSVariant,
-        _objthis: *mut iTJSDispatch2,
+        objthis: *mut iTJSDispatch2,
     ) -> tjs_error {
         let index = match usize::try_from(num) {
             Ok(i) => i,
@@ -1165,22 +1532,19 @@ impl VecDeque {
                 return TJS_E_MEMBERNOTFOUND;
             }
         };
-        if let Some(i) = self.0.get_mut(index) {
-            if param.is_null() {
-                i.assign(());
-            } else {
-                i.assign(unsafe { &*param });
-            }
-        } else {
-            for _ in 0..(index - self.0.len()) {
-                self.0.push_back(tTJSVariant::new());
-            }
-            let p = if param.is_null() {
-                tTJSVariant::new()
-            } else {
-                tTJSVariant::from(unsafe { &*param })
-            };
-            self.0.push_back(p);
+        self.set_slot(objthis, index, param);
+        TJS_S_OK
+    }
+    #[tjs(object_dispatch)]
+    fn invalidate(
+        &mut self,
+        _flag: tjs_uint32,
+        membername: *const tjs_char,
+        _hint: *mut tjs_uint32,
+        objthis: *mut iTJSDispatch2,
+    ) -> tjs_error {
+        if membername.is_null() {
+            self.clear_with_owner(objthis);
         }
         TJS_S_OK
     }
@@ -1261,6 +1625,19 @@ impl VecDeque {
             return TJS_S_FALSE;
         }
         TJS_E_MEMBERNOTFOUND
+    }
+}
+
+impl Drop for VecDeque {
+    fn drop(&mut self) {
+        #[cfg(feature = "drop")]
+        log!("VecDeque dropped {}.", self.0.len());
+        if !self.1.is_null() {
+            let owner = self.1;
+            unsafe { (*owner).add_ref() };
+            self.clear_with_owner(owner);
+            unsafe { (*owner).release() };
+        }
     }
 }
 
@@ -1363,6 +1740,44 @@ fn array_save_struct(#[tjs(this)] this: *mut iTJSDispatch2, name: String, modest
     save_struct_to(this, &name, modestr);
 }
 
+#[tjs2_function]
+fn array_assign_struct(#[tjs(this)] this: *mut iTJSDispatch2, target: &mut tTJSVariant) {
+    let r = unsafe {
+        (*this).func_call(
+            0,
+            tjs_w!("clear"),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            this,
+        )
+    };
+    if TJS_FAILED(r) {
+        throw_exception_message!("Failed to clear array: {r}");
+    }
+    let mut dict_cls = unsafe {
+        (*ptr::addr_of!(DICT_CLASS))
+            .as_ref()
+            .expect("Dictionary class is not initialized")
+            .clone()
+    };
+    let mut array_cls = unsafe {
+        (*ptr::addr_of!(ARRAY_CLASS))
+            .as_ref()
+            .expect("Array class is not initialized")
+            .clone()
+    };
+    let mut idx: tjs_int = 0;
+    arr_assign_struct(target, &mut dict_cls, &mut array_cls, |item| {
+        let hr = unsafe { (*this).prop_set_by_num(TJS_MEMBERENSURE as u32, idx, &item, this) };
+        if TJS_FAILED(hr) {
+            throw_exception_message!("Failed to set array element {idx}: {hr}");
+        }
+        idx += 1;
+    });
+}
+
 #[unsafe(export_name = "V2Link")]
 unsafe extern "system-unwind" fn v2_link(exporter: *mut iTVPFunctionExporter) -> i32 {
     unsafe { TVPInitImportStub(exporter) };
@@ -1375,8 +1790,9 @@ unsafe extern "system-unwind" fn v2_link(exporter: *mut iTVPFunctionExporter) ->
     unsafe { VEC_DEQUE_CLASS = Some(tTJSVariant::from(vec_deque)) };
     let assign = create_array_assign();
     let save_struct = create_array_save_struct();
+    let assign_struct = create_array_assign_struct();
     register_var!(b_tree_map, vec_deque);
-    register_var_on!("Array", case = camel, assign, save_struct);
+    register_var_on!("Array", case = camel, assign, save_struct, assign_struct);
     unsafe { GLOBAL_REF_COUNT_AT_INIT = TVPPluginGlobalRefCount };
     0
 }
@@ -1388,7 +1804,7 @@ unsafe extern "system-unwind" fn v2_unlink() -> i32 {
         return TJS_E_FAIL;
     }
     unregister_var!(b_tree_map, vec_deque);
-    unregister_var_on!("Array", case = camel, assign, save_struct);
+    unregister_var_on!("Array", case = camel, assign, save_struct, assign_struct);
     unsafe {
         ARRAY_CLASS = None;
         DICT_CLASS = None;

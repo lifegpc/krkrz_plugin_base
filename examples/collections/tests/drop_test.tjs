@@ -1,0 +1,35 @@
+global.drop_test = %[];
+
+class DropTest {
+    function DropTest(key) {
+        drop_test[key] = false;
+        this.key = key;
+    }
+    function finalize() {
+        drop_test[this.key] = true;
+    }
+}
+
+function array_drop_test(target, name) {
+    global.aaa = new target();
+    aaa[0] = aaa;
+    aaa[1] = function() {} incontextof aaa;
+    aaa[2] = new DropTest(name);
+    delete global.aaa;
+    if (!global.drop_test[name]) {
+        throw new Exception("Object not dropped, test name: " + name);
+    }
+}
+
+try {
+    array_drop_test(Array, "array");
+} catch (e) {
+    Debug.message(e.message);
+}
+
+if (typeof global.VecDeque == "undefined")
+{
+    Plugins.link("collections.dll");
+}
+array_drop_test(VecDeque, "vec_deque");
+Debug.message("All tests completed.");
